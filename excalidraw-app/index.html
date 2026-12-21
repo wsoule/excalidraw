@@ -220,6 +220,8 @@
     <!-- 100% privacy friendly analytics -->
     <script>
       // need to load this script dynamically bcs. of iframe embed tracking
+      // (never inside the offline iPad Slides app)
+      if (!window.__SLIDES_DECK__) {
       var scriptEle = document.createElement("script");
       scriptEle.setAttribute(
         "src",
@@ -246,6 +248,7 @@
             });
           }
         });
+      }
       }
     </script>
     <!-- end LEGACY GOOGLE ANALYTICS -->

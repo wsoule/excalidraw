@@ -128,3 +128,23 @@
     }
   }
 }
+
+.excalidraw .native-host-back {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  height: var(--lg-button-size, 2.25rem);
+  padding: 0 0.75rem;
+  border: none;
+  border-radius: var(--border-radius-lg, 0.5rem);
+  background: var(--island-bg-color);
+  box-shadow: var(--shadow-island);
+  color: var(--text-primary-color);
+  font-family: inherit;
+  font-size: 0.875rem;
+  cursor: pointer;
+
+  &:active {
+    background: var(--button-hover-bg);
+  }
+}

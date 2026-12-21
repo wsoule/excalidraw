@@ -129,6 +129,7 @@ import {
   LocalData,
   localStorageQuotaExceededAtom,
 } from "./data/LocalData";
+import { getNativeDeck, isNativeHost, nativeHost } from "./data/nativeHost";
 import { isBrowserStorageStateNewer } from "./data/tabSync";
 import { ShareDialog, shareDialogStateAtom } from "./share/ShareDialog";
 import CollabError, { collabErrorIndicatorAtom } from "./collab/CollabError";
@@ -224,6 +225,27 @@ const initializeScene = async (opts: {
     | { isExternalScene: false; id?: null; key?: null }
   )
 > => {
+  if (isNativeHost()) {
+    // the native Slides app owns storage: one .excalidraw file per deck
+    const deck = getNativeDeck()!;
+    const saved = deck.scene;
+    return {
+      scene: {
+        elements: restoreElements(saved?.elements, null, {
+          repairBindings: true,
+          deleteInvisibleElements: true,
+        }),
+        appState: {
+          ...restoreAppState(saved?.appState, null),
+          name: saved?.appState?.name || deck.name,
+        },
+        files: saved?.files || {},
+        scrollToContent: true,
+      },
+      isExternalScene: false,
+    };
+  }
+
   const searchParams = new URLSearchParams(window.location.search);
   const id = searchParams.get("id");
   const jsonBackendMatch = window.location.hash.match(
@@ -377,7 +399,7 @@ const ExcalidrawWrapper = () => {
   const excalidrawAPI = useExcalidrawAPI();
 
   const [errorMessage, setErrorMessage] = useState("");
-  const isCollabDisabled = isRunningInIframe();
+  const isCollabDisabled = isRunningInIframe() || isNativeHost();
 
   const { editorTheme, appTheme, setAppTheme } = useHandleAppTheme();
 
@@ -563,6 +585,28 @@ const ExcalidrawWrapper = () => {
       return;
     }
 
+    if (isNativeHost()) {
+      nativeHost.attach(excalidrawAPI);
+      initializeScene({ collabAPI, excalidrawAPI }).then((data) => {
+        initialStatePromiseRef.current.promise.resolve(data.scene);
+        nativeHost.ready();
+        // open zoomed to fit the slides
+        setTimeout(() => {
+          const elements = excalidrawAPI.getSceneElements();
+          if (elements.length) {
+            excalidrawAPI.setViewport({
+              target: elements,
+              fit: "scale-down",
+              animation: false,
+              offsets: { ui: true },
+            });
+          }
+        });
+      });
+      // no hash routing, tab sync or browser storage in the native app
+      return;
+    }
+
     initializeScene({ collabAPI, excalidrawAPI }).then(async (data) => {
       loadImages(data, /* isInitialLoad */ true);
       initialStatePromiseRef.current.promise.resolve(data.scene);
@@ -722,9 +766,34 @@ const ExcalidrawWrapper = () => {
       collabAPI.syncElements(elements);
     }
 
-    // this check is redundant, but since this is a hot path, it's best
-    // not to evaludate the nested expression every time
-    if (!LocalData.isSavePaused()) {
+    if (isNativeHost()) {
+      nativeHost.save(elements, appState, files);
+      // images are saved inside the deck file, so they're never "pending"
+      if (
+        excalidrawAPI &&
+        elements.some(
+          (el) =>
+            isInitializedImageElement(el) &&
+            el.status === "pending" &&
+            files[el.fileId],
+        )
+      ) {
+        excalidrawAPI.updateScene({
+          elements: excalidrawAPI
+            .getSceneElementsIncludingDeleted()
+            .map((el) =>
+              isInitializedImageElement(el) &&
+              el.status === "pending" &&
+              files[el.fileId]
+                ? newElementWith(el, { status: "saved" })
+                : el,
+            ),
+          captureUpdate: CaptureUpdateAction.NEVER,
+        });
+      }
+    } else if (!LocalData.isSavePaused()) {
+      // this check is redundant, but since this is a hot path, it's best
+      // not to evaludate the nested expression every time
       LocalData.save(elements, appState, files, () => {
         if (excalidrawAPI) {
           let didChange = false;
@@ -958,8 +1027,8 @@ const ExcalidrawWrapper = () => {
           canvasActions: {
             toggleTheme: true,
             export: {
-              onExportToBackend,
-              renderCustomUI: excalidrawAPI
+              onExportToBackend: isNativeHost() ? undefined : onExportToBackend,
+              renderCustomUI: excalidrawAPI && !isNativeHost()
                 ? (elements, appState, files) => {
                     return (
                       <ExportToExcalidrawPlus
@@ -994,6 +1063,29 @@ const ExcalidrawWrapper = () => {
         theme={editorTheme}
         onThemeChange={setAppTheme}
         renderTopRightUI={(isMobile) => {
+          if (isNativeHost()) {
+            return (
+              <div className="excalidraw-ui-top-right">
+                <button
+                  type="button"
+                  className="native-host-back"
+                  title="All presentations"
+                  onClick={() => nativeHost.close()}
+                >
+                  <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden>
+                    <path
+                      d="M4 5h6v6H4zM14 5h6v6h-6zM4 15h6v4H4zM14 15h6v4h-6z"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  {!isMobile && <span>Presentations</span>}
+                </button>
+              </div>
+            );
+          }
           if (isMobile || !collabAPI || isCollabDisabled) {
             return null;
           }

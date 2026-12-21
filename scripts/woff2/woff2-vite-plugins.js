@@ -17,6 +17,19 @@ module.exports.woff2BrowserPlugin = () => {
       isDev = command === "serve";
     },
     transform(code, id) {
+      // offline builds (the iPad Slides app) keep every font in the bundle
+      if (!isDev && process.env.VITE_APP_LOCAL_ASSETS === "true") {
+        if (id.endsWith("excalidraw-app/index.html")) {
+          return code.replace(
+            "<!-- PLACEHOLDER:EXCALIDRAW_APP_FONTS -->",
+            `<script>
+        window.EXCALIDRAW_ASSET_PATH = [new URL("./", window.location.href).href];
+      </script>`,
+          );
+        }
+        return;
+      }
+
       // using copy / replace as fonts defined in the `.css` don't have to be manually copied over (vite/rollup does this automatically),
       // but at the same time can't be easily prefixed with the `EXCALIDRAW_ASSET_PATH` only for the `excalidraw-app`
       if (!isDev && id.endsWith("/excalidraw/fonts/fonts.css")) {
