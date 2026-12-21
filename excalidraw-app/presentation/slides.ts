@@ -25,21 +25,39 @@ import type { PdfImagePage } from "./pdf";
 
 /**
  * Slide order is persisted on each frame's `customData`, so it travels with
- * the scene (saved .excalidraw files, share links, collaboration).
+ * the scene (saved .excalidraw files, share links, collaboration): a number,
+ * or a list of numbers for a slide that's shown more than once (e.g. a tier
+ * list you come back to between other slides).
  */
 const SLIDE_ORDER_KEY = "presentationIndex";
 
+/**
+ * Live slides are shown as the real canvas while presenting, so their
+ * elements can be dragged around (and the changes are kept).
+ */
+const SLIDE_LIVE_KEY = "presentationLive";
+
 export type Slide = NonDeleted<ExcalidrawFrameLikeElement>;
 
-const getSlideOrder = (frame: ExcalidrawFrameLikeElement): number | null => {
+const isOrderValue = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value);
+
+const getSlideOrders = (frame: ExcalidrawFrameLikeElement): number[] | null => {
   const value = frame.customData?.[SLIDE_ORDER_KEY];
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
+  if (isOrderValue(value)) {
+    return [value];
+  }
+  if (Array.isArray(value)) {
+    const orders = value.filter(isOrderValue);
+    return orders.length ? orders : null;
+  }
+  return null;
 };
 
 /**
- * Frames in presentation order: frames with an explicit order first, then the
- * rest in scene order (i.e. order of creation, for frames that were never
- * reordered).
+ * Slides in presentation order (a frame shown more than once is in the list
+ * more than once): positions stored on frames first, then frames that were
+ * never ordered, in scene order (i.e. order of creation).
  */
 export const getSlides = (elements: readonly ExcalidrawElement[]): Slide[] => {
   return elements
@@ -47,11 +65,13 @@ export const getSlides = (elements: readonly ExcalidrawElement[]): Slide[] => {
       (element): element is Slide =>
         !element.isDeleted && isFrameLikeElement(element),
     )
-    .map((frame, sceneIndex) => ({
-      frame,
-      sceneIndex,
-      order: getSlideOrder(frame),
-    }))
+    .flatMap((frame, sceneIndex) =>
+      (getSlideOrders(frame) ?? [null]).map((order) => ({
+        frame,
+        sceneIndex,
+        order,
+      })),
+    )
     .sort((a, b) => {
       if (a.order !== null && b.order !== null && a.order !== b.order) {
         return a.order - b.order;
@@ -67,40 +87,134 @@ export const getSlides = (elements: readonly ExcalidrawElement[]): Slide[] => {
     .map(({ frame }) => frame);
 };
 
-/** Moves a slide to `toIndex` and persists the order of all slides. */
+/** How many times each slide is shown. */
+export const countSlideShows = (slides: readonly Slide[]) => {
+  const counts = new Map<string, number>();
+  for (const slide of slides) {
+    counts.set(slide.id, (counts.get(slide.id) ?? 0) + 1);
+  }
+  return counts;
+};
+
+/** Persists `slides` (by id, repeats allowed) as the presentation order. */
+const saveSlideOrder = (
+  api: ExcalidrawImperativeAPI,
+  slideIds: readonly string[],
+) => {
+  const positions = new Map<string, number[]>();
+  slideIds.forEach((id, index) => {
+    positions.set(id, [...(positions.get(id) ?? []), index]);
+  });
+
+  let didChange = false;
+  const elements = api.getSceneElementsIncludingDeleted().map((element) => {
+    const orders = positions.get(element.id);
+    if (!orders || !isFrameLikeElement(element) || element.isDeleted) {
+      return element;
+    }
+    const value = orders.length === 1 ? orders[0] : orders;
+    const current = getSlideOrders(element);
+    if (
+      current &&
+      current.length === orders.length &&
+      current.every((order, i) => order === orders[i]) &&
+      Array.isArray(element.customData?.[SLIDE_ORDER_KEY]) ===
+        Array.isArray(value)
+    ) {
+      return element;
+    }
+    didChange = true;
+    return newElementWith(element, {
+      customData: { ...element.customData, [SLIDE_ORDER_KEY]: value },
+    });
+  });
+
+  if (didChange) {
+    api.updateScene({
+      elements,
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+  }
+};
+
+const currentSlideIds = (api: ExcalidrawImperativeAPI) =>
+  getSlides(api.getSceneElementsIncludingDeleted()).map((slide) => slide.id);
+
+/**
+ * Moves the slide at `fromIndex` (a position in the presentation, not a
+ * frame: a slide shown twice has two) to `toIndex`.
+ */
 export const moveSlide = (
   api: ExcalidrawImperativeAPI,
-  slideId: string,
+  fromIndex: number,
   toIndex: number,
 ) => {
-  const allElements = api.getSceneElementsIncludingDeleted();
-  const slides = getSlides(allElements);
-  const fromIndex = slides.findIndex((slide) => slide.id === slideId);
-  if (fromIndex === -1) {
+  const slideIds = currentSlideIds(api);
+  if (fromIndex < 0 || fromIndex >= slideIds.length) {
     return;
   }
-  const clampedToIndex = Math.max(0, Math.min(slides.length - 1, toIndex));
+  const clampedToIndex = Math.max(0, Math.min(slideIds.length - 1, toIndex));
   if (clampedToIndex === fromIndex) {
     return;
   }
+  const [moved] = slideIds.splice(fromIndex, 1);
+  slideIds.splice(clampedToIndex, 0, moved);
+  saveSlideOrder(api, slideIds);
+};
 
-  const [moved] = slides.splice(fromIndex, 1);
-  slides.splice(clampedToIndex, 0, moved);
+/** Shows the slide `slideId` (again) right after position `afterIndex`. */
+export const insertSlideAfter = (
+  api: ExcalidrawImperativeAPI,
+  afterIndex: number,
+  slideId: string,
+) => {
+  const slideIds = currentSlideIds(api);
+  if (!slideIds.includes(slideId)) {
+    return;
+  }
+  const at = Math.max(0, Math.min(slideIds.length, afterIndex + 1));
+  slideIds.splice(at, 0, slideId);
+  saveSlideOrder(api, slideIds);
+};
 
-  const nextOrder = new Map(slides.map((slide, index) => [slide.id, index]));
+/**
+ * Removes one showing of a slide that's shown more than once (the frame
+ * itself stays; a slide shown once can't be removed this way).
+ */
+export const removeSlideShowing = (
+  api: ExcalidrawImperativeAPI,
+  index: number,
+) => {
+  const slideIds = currentSlideIds(api);
+  const id = slideIds[index];
+  if (!id || slideIds.filter((slideId) => slideId === id).length < 2) {
+    return;
+  }
+  slideIds.splice(index, 1);
+  saveSlideOrder(api, slideIds);
+};
 
+/** Whether presenting the slide shows the editable canvas. */
+export const isSlideLive = (slide: ExcalidrawFrameLikeElement) =>
+  slide.customData?.[SLIDE_LIVE_KEY] === true;
+
+export const setSlideLive = (
+  api: ExcalidrawImperativeAPI,
+  slideId: string,
+  live: boolean,
+) => {
   api.updateScene({
-    elements: allElements.map((element) => {
-      const order = nextOrder.get(element.id);
+    elements: api.getSceneElementsIncludingDeleted().map((element) => {
       if (
-        order === undefined ||
+        element.id !== slideId ||
         !isFrameLikeElement(element) ||
-        getSlideOrder(element) === order
+        isSlideLive(element) === live
       ) {
         return element;
       }
+      const { [SLIDE_LIVE_KEY]: _, ...customData } = element.customData ?? {};
       return newElementWith(element, {
-        customData: { ...element.customData, [SLIDE_ORDER_KEY]: order },
+        customData: live ? { ...customData, [SLIDE_LIVE_KEY]: true } : customData,
       });
     }),
     captureUpdate: CaptureUpdateAction.IMMEDIATELY,

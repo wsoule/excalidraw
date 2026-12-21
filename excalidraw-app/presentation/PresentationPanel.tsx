@@ -10,22 +10,39 @@ import { isReplayEnabled } from "./drawingTiming";
 import { useStartPresentation } from "./PresentationMode";
 import { RecordingsPanel } from "./RecordingsPanel";
 import {
+  countSlideShows,
   exportPresentationToPdf,
   getSlides,
+  insertSlideAfter,
+  isSlideLive,
   isSlideReplayEnabled,
   moveSlide,
+  removeSlideShowing,
   setReplayEnabled,
+  setSlideLive,
   setSlideReplayEnabled,
 } from "./slides";
 
-type SlideListItem = { id: string; title: string; replay: boolean };
+type SlideListItem = {
+  id: string;
+  title: string;
+  replay: boolean;
+  live: boolean;
+  /** how many times this slide is in the presentation */
+  shows: number;
+};
 
-const toListItems = (elements: readonly ExcalidrawElement[]) =>
-  getSlides(elements).map((slide) => ({
+const toListItems = (elements: readonly ExcalidrawElement[]) => {
+  const slides = getSlides(elements);
+  const shows = countSlideShows(slides);
+  return slides.map((slide) => ({
     id: slide.id,
     title: getFrameLikeTitle(slide),
     replay: isSlideReplayEnabled(slide),
+    live: isSlideLive(slide),
+    shows: shows.get(slide.id) ?? 1,
   }));
+};
 
 const isSameList = (a: SlideListItem[], b: SlideListItem[]) =>
   a.length === b.length &&
@@ -33,8 +50,22 @@ const isSameList = (a: SlideListItem[], b: SlideListItem[]) =>
     (item, i) =>
       item.id === b[i].id &&
       item.title === b[i].title &&
-      item.replay === b[i].replay,
+      item.replay === b[i].replay &&
+      item.live === b[i].live &&
+      item.shows === b[i].shows,
   );
+
+/** every slide once, in presentation order (for "show after this") */
+const uniqueSlides = (slides: readonly SlideListItem[]) => {
+  const seen = new Set<string>();
+  return slides.filter((slide) => {
+    if (seen.has(slide.id)) {
+      return false;
+    }
+    seen.add(slide.id);
+    return true;
+  });
+};
 
 type SelectionSummary = { ids: string[]; animated: number };
 
@@ -92,8 +123,18 @@ export const PresentationPanel = () => {
         isSameSelection(prev, nextSelection) ? prev : nextSelection,
       );
     };
-    update(excalidrawAPI.getSceneElements(), excalidrawAPI.getAppState());
-    return excalidrawAPI.onChange(update);
+    const refresh = () =>
+      update(excalidrawAPI.getSceneElements(), excalidrawAPI.getAppState());
+    refresh();
+    // the tab can mount mid-load, before the scene's first change event
+    const timers = [100, 500, 1500].map((delay) =>
+      window.setTimeout(refresh, delay),
+    );
+    const unsubscribe = excalidrawAPI.onChange(update);
+    return () => {
+      timers.forEach((timer) => window.clearTimeout(timer));
+      unsubscribe();
+    };
   }, [excalidrawAPI]);
 
   const goToSlide = (id: string) => {
@@ -141,66 +182,141 @@ export const PresentationPanel = () => {
       {slides.length ? (
         <ol className="presentation-panel__list">
           {slides.map((slide, index) => (
-            <li key={slide.id} className="presentation-panel__item">
-              <span className="presentation-panel__number">{index + 1}</span>
-              <button
-                type="button"
-                className="presentation-panel__name"
-                title="Show on canvas"
-                onClick={() => goToSlide(slide.id)}
-              >
-                {slide.title}
-              </button>
-              <button
-                type="button"
-                className="presentation-panel__icon-button presentation-panel__replay-toggle"
-                aria-label="Replay drawing when presenting"
-                aria-pressed={slide.replay}
-                title={
-                  slide.replay
-                    ? "Replays how it was drawn (click to show it finished)"
-                    : "Shows it finished (click to replay how it was drawn)"
-                }
-                onClick={() =>
-                  excalidrawAPI &&
-                  setSlideReplayEnabled(excalidrawAPI, slide.id, !slide.replay)
-                }
-              >
-                ✎
-              </button>
-              <button
-                type="button"
-                className="presentation-panel__icon-button"
-                aria-label="Move slide up"
-                title="Move up"
-                disabled={index === 0}
-                onClick={() =>
-                  excalidrawAPI && moveSlide(excalidrawAPI, slide.id, index - 1)
-                }
-              >
-                ↑
-              </button>
-              <button
-                type="button"
-                className="presentation-panel__icon-button"
-                aria-label="Move slide down"
-                title="Move down"
-                disabled={index === slides.length - 1}
-                onClick={() =>
-                  excalidrawAPI && moveSlide(excalidrawAPI, slide.id, index + 1)
-                }
-              >
-                ↓
-              </button>
-              <button
-                type="button"
-                className="presentation-panel__icon-button"
-                aria-label="Present from this slide"
-                title="Present from here"
-                onClick={() => startPresentation(index)}
-              >
-                ▶
-              </button>
+            <li
+              // a slide can be in the list more than once
+              key={`${slide.id}:${index}`}
+              className={`presentation-panel__item${
+                slide.shows > 1 ? " presentation-panel__item--repeated" : ""
+              }`}
+            >
+              <div className="presentation-panel__row">
+                <span className="presentation-panel__number">{index + 1}</span>
+                <button
+                  type="button"
+                  className="presentation-panel__name"
+                  title="Show on canvas"
+                  onClick={() => goToSlide(slide.id)}
+                >
+                  {slide.title}
+                  {slide.shows > 1 && (
+                    <span className="presentation-panel__badge">
+                      {" "}
+                      ×{slide.shows}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="presentation-panel__icon-button"
+                  aria-label="Present from this slide"
+                  title="Present from here"
+                  onClick={() => startPresentation(index)}
+                >
+                  ▶
+                </button>
+              </div>
+              <div className="presentation-panel__row presentation-panel__row--tools">
+                <button
+                  type="button"
+                  className="presentation-panel__icon-button presentation-panel__replay-toggle"
+                  aria-label="Replay drawing when presenting"
+                  aria-pressed={slide.replay}
+                  title={
+                    slide.replay
+                      ? "Replays how it was drawn (click to show it finished)"
+                      : "Shows it finished (click to replay how it was drawn)"
+                  }
+                  onClick={() =>
+                    excalidrawAPI &&
+                    setSlideReplayEnabled(
+                      excalidrawAPI,
+                      slide.id,
+                      !slide.replay,
+                    )
+                  }
+                >
+                  ✎
+                </button>
+                <button
+                  type="button"
+                  className="presentation-panel__pill-toggle"
+                  aria-pressed={slide.live}
+                  title={
+                    slide.live
+                      ? "Live: while presenting, things on this slide can be dragged (and stay moved)"
+                      : "Click to make it live: drag things on it while presenting"
+                  }
+                  onClick={() =>
+                    excalidrawAPI &&
+                    setSlideLive(excalidrawAPI, slide.id, !slide.live)
+                  }
+                >
+                  ✋ Live
+                </button>
+                <button
+                  type="button"
+                  className="presentation-panel__icon-button"
+                  aria-label="Move slide up"
+                  title="Move up"
+                  disabled={index === 0}
+                  onClick={() =>
+                    excalidrawAPI && moveSlide(excalidrawAPI, index, index - 1)
+                  }
+                >
+                  ↑
+                </button>
+                <button
+                  type="button"
+                  className="presentation-panel__icon-button"
+                  aria-label="Move slide down"
+                  title="Move down"
+                  disabled={index === slides.length - 1}
+                  onClick={() =>
+                    excalidrawAPI && moveSlide(excalidrawAPI, index, index + 1)
+                  }
+                >
+                  ↓
+                </button>
+                <label
+                  className="presentation-panel__icon-button presentation-panel__add"
+                  title="Show a slide (again) after this one"
+                >
+                  +
+                  <select
+                    aria-label="Show a slide after this one"
+                    value=""
+                    onChange={(event) => {
+                      const id = event.target.value;
+                      event.target.value = "";
+                      if (excalidrawAPI && id) {
+                        insertSlideAfter(excalidrawAPI, index, id);
+                      }
+                    }}
+                  >
+                    <option value="" disabled>
+                      Show after this slide…
+                    </option>
+                    {uniqueSlides(slides).map((option) => (
+                      <option key={option.id} value={option.id}>
+                        {option.title}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {slide.shows > 1 && (
+                  <button
+                    type="button"
+                    className="presentation-panel__icon-button"
+                    aria-label="Remove this showing"
+                    title="Don't show it here (it's still shown elsewhere)"
+                    onClick={() =>
+                      excalidrawAPI && removeSlideShowing(excalidrawAPI, index)
+                    }
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
             </li>
           ))}
         </ol>
@@ -253,7 +369,10 @@ export const PresentationPanel = () => {
       {!!slides.length && (
         <p className="presentation-panel__hint">
           While presenting: → / Space / tap right for next, ← / tap left for
-          previous, Esc to exit. ✎ slides replay how they were drawn (R to
+          previous, Esc to exit. + shows any slide (again) after that one, so you
+          can come back to the same slide, like a tier list, between others.
+          ✋ Live slides are the real canvas while presenting: drag things on
+          them and they stay moved (‹ › or arrow keys to change slides). ✎ slides replay how they were drawn (R to
           replay, A to turn off for all); select elements to choose which ones
           animate. The Apple Pencil always draws (double-tap the screen with it
           to switch pen ↔ laser); D / L turn on the pen / laser for a finger or

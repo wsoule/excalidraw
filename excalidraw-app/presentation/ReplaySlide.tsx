@@ -63,8 +63,16 @@ export const ReplaySlide = ({
         const startTime = performance.now();
         const tick = (now: number) => {
           const time = now - startTime;
-          replay.seek(time);
-          if (time >= replay.duration) {
+          try {
+            replay.seek(time);
+          } catch (error) {
+            // never get stuck "playing" (next would only try to finish it)
+            console.error(error);
+            playing = false;
+            replay.seek(Infinity);
+            return;
+          }
+          if (!(time < replay.duration)) {
             playing = false;
             return;
           }
@@ -76,8 +84,8 @@ export const ReplaySlide = ({
           isPlaying: () => playing,
           finish: () => {
             cancelAnimationFrame(frame);
-            replay.seek(Infinity);
             playing = false;
+            replay.seek(Infinity);
           },
         };
         controllerRef.current = controller;

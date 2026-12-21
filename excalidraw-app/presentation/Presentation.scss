@@ -15,6 +15,27 @@
     cursor: none;
   }
 
+  // a live slide is the editor's canvas underneath: see-through, and
+  // touches go to the canvas (drag things) unless the pen/laser is on
+  &--live {
+    background: transparent;
+
+    &:not(.presentation-mode--drawing) {
+      pointer-events: none;
+    }
+
+    .presentation-mode__controls {
+      pointer-events: auto;
+    }
+  }
+
+  &__live-mask {
+    position: fixed;
+    pointer-events: none;
+    // everything around the slide is black, like the other slides
+    box-shadow: 0 0 0 200vmax #000;
+  }
+
   &__slide {
     width: 100%;
     height: 100%;
@@ -292,11 +313,66 @@
 
   &__item {
     display: flex;
-    align-items: center;
-    gap: 0.25rem;
+    flex-direction: column;
+    gap: 0.125rem;
     padding: 0.25rem 0.25rem 0.25rem 0.5rem;
     border-radius: var(--border-radius-lg, 0.5rem);
     border: 1px solid var(--default-border-color);
+
+    &--repeated {
+      border-left: 3px solid var(--color-primary);
+    }
+  }
+
+  &__row {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+
+    &--tools {
+      padding-left: 1.5rem;
+    }
+  }
+
+  &__badge {
+    color: var(--color-primary);
+    font-size: 0.75rem;
+  }
+
+  &__pill-toggle {
+    height: 1.75rem;
+    padding: 0 0.5rem;
+    border-radius: 999px;
+    border: 1px solid var(--default-border-color);
+    background: transparent;
+    color: var(--text-primary-color);
+    font-family: inherit;
+    font-size: 0.75rem;
+    cursor: pointer;
+    opacity: 0.5;
+
+    &[aria-pressed="true"] {
+      opacity: 1;
+      border-color: var(--color-primary);
+      background: var(--color-primary);
+      color: var(--color-surface-lowest, #fff);
+    }
+  }
+
+  &__add {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 600;
+
+    select {
+      position: absolute;
+      inset: 0;
+      opacity: 0;
+      width: 100%;
+      cursor: pointer;
+    }
   }
 
   &__number {
@@ -436,5 +512,17 @@
       opacity: 0.3;
       cursor: default;
     }
+  }
+}
+
+// while a live slide is presented, only the canvas shows
+body.presentation-live .excalidraw {
+  .layer-ui__wrapper,
+  .App-menu,
+  .App-bottom-bar,
+  .layer-ui__wrapper__footer,
+  .excalidraw-ui-top-right,
+  .sidebar {
+    display: none !important;
   }
 }

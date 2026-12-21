@@ -10,8 +10,12 @@ import { createImagePdf } from "../presentation/pdf";
 import {
   getSlides,
   isSlideReplayEnabled,
+  insertSlideAfter,
+  isSlideLive,
   moveSlide,
+  removeSlideShowing,
   setReplayEnabled,
+  setSlideLive,
   setSlideReplayEnabled,
 } from "../presentation/slides";
 
@@ -79,7 +83,7 @@ describe("moveSlide", () => {
       frame("c"),
     ]);
 
-    moveSlide(api, "c", 0);
+    moveSlide(api, 2, 0);
 
     expect(ids(getSlides(getElements()))).toEqual(["c", "a", "b"]);
     // scene (z-)order is untouched
@@ -99,7 +103,7 @@ describe("moveSlide", () => {
     });
     const { api, getElements } = createAPI([a, frame("b")]);
 
-    moveSlide(api, "a", 1);
+    moveSlide(api, 0, 1);
 
     const nextA = getElements()[0];
     expect(nextA.customData).toEqual({ foo: "bar", presentationIndex: 1 });
@@ -108,7 +112,7 @@ describe("moveSlide", () => {
 
   it("keeps the order when saved to and loaded from a .excalidraw file", () => {
     const { api, getElements } = createAPI([frame("a"), frame("b")]);
-    moveSlide(api, "b", 0);
+    moveSlide(api, 1, 0);
 
     const json = JSON.parse(serializeAsJSON(getElements(), {}, {}, "local"));
     const restored = restoreElements(json.elements, null);
@@ -118,10 +122,73 @@ describe("moveSlide", () => {
 
   it("is a no-op when the slide doesn't move", () => {
     const { api, updateScene } = createAPI([frame("a"), frame("b")]);
-    moveSlide(api, "a", 0);
-    moveSlide(api, "a", -1);
-    moveSlide(api, "missing", 1);
+    moveSlide(api, 0, 0);
+    moveSlide(api, 0, -1);
+    moveSlide(api, 5, 1);
     expect(updateScene).not.toHaveBeenCalled();
+  });
+});
+
+describe("repeated slides", () => {
+  it("shows a slide again after any position, and keeps it in files", () => {
+    const { api, getElements } = createAPI([
+      frame("tier"),
+      frame("a"),
+      frame("b"),
+      frame("c"),
+    ]);
+
+    // tier, a, b, tier, c, tier
+    insertSlideAfter(api, 2, "tier");
+    insertSlideAfter(api, 4, "tier");
+    expect(ids(getSlides(getElements()))).toEqual([
+      "tier",
+      "a",
+      "b",
+      "tier",
+      "c",
+      "tier",
+    ]);
+    expect(getElements()[0].customData?.presentationIndex).toEqual([0, 3, 5]);
+
+    const json = JSON.parse(serializeAsJSON(getElements(), {}, {}, "local"));
+    expect(ids(getSlides(restoreElements(json.elements, null)))).toEqual([
+      "tier",
+      "a",
+      "b",
+      "tier",
+      "c",
+      "tier",
+    ]);
+  });
+
+  it("moves one showing of a repeated slide", () => {
+    const { api, getElements } = createAPI([frame("tier"), frame("a")]);
+    insertSlideAfter(api, 1, "tier");
+    moveSlide(api, 2, 1);
+    expect(ids(getSlides(getElements()))).toEqual(["tier", "tier", "a"]);
+  });
+
+  it("removes a repeat but never a slide's only showing", () => {
+    const { api, getElements } = createAPI([frame("tier"), frame("a")]);
+    insertSlideAfter(api, 1, "tier");
+    removeSlideShowing(api, 1);
+    expect(ids(getSlides(getElements()))).toEqual(["tier", "a", "tier"]);
+    removeSlideShowing(api, 0);
+    expect(ids(getSlides(getElements()))).toEqual(["a", "tier"]);
+    expect(getElements()[0].customData?.presentationIndex).toBe(1);
+    removeSlideShowing(api, 1);
+    expect(ids(getSlides(getElements()))).toEqual(["a", "tier"]);
+  });
+});
+
+describe("live slides", () => {
+  it("toggles live and stores only when on", () => {
+    const { api, getElements } = createAPI([frame("a")]);
+    setSlideLive(api, "a", true);
+    expect(isSlideLive(getSlides(getElements())[0])).toBe(true);
+    setSlideLive(api, "a", false);
+    expect(getElements()[0].customData).toEqual({});
   });
 });
 

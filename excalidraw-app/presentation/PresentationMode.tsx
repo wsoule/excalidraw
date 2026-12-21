@@ -9,9 +9,11 @@ import { renderSlideForReplay } from "./slideReplay";
 import {
   getSlideRenderInput,
   getSlides,
+  isSlideLive,
   isSlideReplayEnabled,
   renderSlideToSvgUrl,
 } from "./slides";
+import { useLiveSlide } from "./liveSlide";
 import { useDrawingRecorder } from "./useDrawingRecorder";
 import { ReplaySlide } from "./ReplaySlide";
 import {
@@ -218,6 +220,10 @@ const Presenter = ({
     () => new Map(),
   );
   const slideId = slides[index].id;
+  // live: the real canvas, so things on the slide can be dragged
+  const excalidrawAPI = useExcalidrawAPI();
+  const live = isSlideLive(slides[index]);
+  const liveRect = useLiveSlide(excalidrawAPI, live ? slides[index] : null);
   const slideInk = ink.get(slideId) ?? EMPTY_INK;
   const hasUnkeptInk = slideInk.some((stroke) => !stroke.kept);
 
@@ -864,11 +870,14 @@ const Presenter = ({
       className={`presentation-mode${
         // keep the cursor while drawing/pointing, and the controls while
         // recording
-        controlsVisible || tool || recordingStart !== null
+        controlsVisible || tool || live || recordingStart !== null
           ? ""
           : " presentation-mode--idle"
       }${clean ? " presentation-mode--clean" : ""}${
         tool ? " presentation-mode--drawing" : ""
+      }${
+        // see-through: touches reach the canvas unless the pen/laser is on
+        live ? " presentation-mode--live" : ""
       }`}
       tabIndex={-1}
       role="dialog"
@@ -882,7 +891,19 @@ const Presenter = ({
       onPointerCancel={endDrawing}
       onContextMenu={(event) => event.preventDefault()}
     >
-      {canReplay && visit.play ? (
+      {live ? (
+        liveRect && (
+          <div
+            className="presentation-mode__live-mask"
+            style={{
+              left: liveRect.x,
+              top: liveRect.y,
+              width: liveRect.width,
+              height: liveRect.height,
+            }}
+          />
+        )
+      ) : canReplay && visit.play ? (
         <ReplaySlide
           key={`${index}:${visit.token}`}
           slide={slides[index]}
