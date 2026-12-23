@@ -13,6 +13,7 @@ import {
   isSlideReplayEnabled,
   renderSlideToSvgUrl,
 } from "./slides";
+import { FingerNavigation, areFingersForNavigation } from "./fingerNavigation";
 import { startLiveDrag } from "./liveDrag";
 import { useLiveSlide } from "./liveSlide";
 import { useDrawingRecorder } from "./useDrawingRecorder";
@@ -57,7 +58,6 @@ import type { Slide, SlideRenderInput } from "./slides";
 export const presentationAtom = atom<{ startIndex: number } | null>(null);
 
 const CONTROLS_HIDE_DELAY = 2500;
-const SWIPE_THRESHOLD = 50;
 const ANIMATE_STORAGE_KEY = "excalidraw-presentation-animate";
 
 const EMPTY_INK: readonly InkStroke[] = [];
@@ -74,8 +74,6 @@ const PENCIL_TAP_DISTANCE = 10;
  * written close together (a colon, "ü", ...) aren't one
  */
 const PENCIL_DOUBLE_TAP_DISTANCE = 15;
-/** ignore finger taps this soon after using the Pencil (resting palm) */
-const PALM_GUARD_TIME = 1000;
 
 const LASER_BROADCAST_INTERVAL = 25;
 const FULLSCREEN_HINT_DURATION = 4000;
@@ -230,13 +228,14 @@ const Presenter = ({
   >(() => new Map());
   const live = liveOverrides.get(slideId) ?? isSlideLive(slides[index]);
   const liveRect = useLiveSlide(excalidrawAPI, live ? slides[index] : null);
+  const [fingers] = useState(() => new FingerNavigation());
   useEffect(() => {
     if (live && excalidrawAPI) {
-      return startLiveDrag(excalidrawAPI, slideId, (direction) =>
+      return startLiveDrag(excalidrawAPI, slideId, fingers, (direction) =>
         direction === "next" ? next() : prev(),
       );
     }
-  }, [live, excalidrawAPI, slideId, next, prev]);
+  }, [live, excalidrawAPI, slideId, fingers, next, prev]);
   const slideInk = ink.get(slideId) ?? EMPTY_INK;
   // on a live slide, kept ink is on the canvas already (and can be dragged)
   const shownInk = useMemo(
@@ -723,9 +722,10 @@ const Presenter = ({
     slides.length,
   ]);
 
-  // pointers: the Pencil uses `pencilTool`, fingers/mouse the selected tool,
-  // and without one, tap/click right side → next, left side → previous,
-  // swipe on touch
+  // pointers: the Pencil uses the selected tool (or `pencilTool`), fingers
+  // change slides (tap right side → next, left side → previous, or swipe).
+  // The mouse, and fingers where there's no pen, use the selected tool, and
+  // change slides without one
   const inkInputRef = useRef<LayerInput | null>(null);
   const laserInputRef = useRef<LayerInput | null>(null);
   const drawingRef = useRef<{
@@ -742,8 +742,7 @@ const Presenter = ({
     time: number;
     strokeId: string | null;
   } | null>(null);
-  const lastPencilUseRef = useRef(-Infinity);
-  const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
+  const isMouseDownRef = useRef(false);
 
   const getInput = (drawingTool: "pen" | "laser") =>
     drawingTool === "pen" ? inkInputRef.current : laserInputRef.current;
@@ -793,14 +792,24 @@ const Presenter = ({
   };
 
   const onPointerDown = (event: React.PointerEvent) => {
+    const pencil = event.pointerType === "pen";
+    const finger = event.pointerType === "touch";
+    if (pencil) {
+      fingers.penUsed();
+      if (drawingRef.current) {
+        // never stuck on a pointer whose end got lost
+        getInput(drawingRef.current.tool)?.up();
+        drawingRef.current = null;
+      }
+    }
     if (event.button > 0 || drawingRef.current) {
       return;
     }
-    const pencil = event.pointerType === "pen";
-    if (pencil) {
-      lastPencilUseRef.current = performance.now();
-    }
-    const drawingTool = pencil ? tool ?? pencilTool : tool;
+    const drawingTool = pencil
+      ? tool ?? pencilTool
+      : finger && areFingersForNavigation()
+      ? null
+      : tool;
     if (drawingTool) {
       // drawing, not navigating
       event.currentTarget.setPointerCapture?.(event.pointerId);
@@ -815,14 +824,11 @@ const Presenter = ({
       getInput(drawingTool)?.down(event);
       return;
     }
-    // a palm resting on the screen while using the Pencil
-    if (
-      event.pointerType === "touch" &&
-      performance.now() - lastPencilUseRef.current < PALM_GUARD_TIME
-    ) {
-      return;
+    if (finger) {
+      fingers.fingerDown(event);
+    } else {
+      isMouseDownRef.current = true;
     }
-    pointerStartRef.current = { x: event.clientX, y: event.clientY };
   };
 
   const onPointerMove = (event: React.PointerEvent) => {
@@ -842,7 +848,7 @@ const Presenter = ({
     drawingRef.current = null;
     const stroke = getInput(drawing.tool)?.up() ?? null;
     if (drawing.pencil) {
-      lastPencilUseRef.current = performance.now();
+      fingers.penUsed();
       if (event.type === "pointerup") {
         onPencilUp(event, drawing, stroke);
       }
@@ -854,20 +860,16 @@ const Presenter = ({
     if (endDrawing(event)) {
       return;
     }
-    const start = pointerStartRef.current;
-    pointerStartRef.current = null;
     showControls();
-    if (!start || event.button > 0) {
-      return;
+    let direction: "next" | "prev" | null = null;
+    if (event.pointerType === "touch") {
+      direction = fingers.fingerUp(event);
+    } else if (isMouseDownRef.current && event.button === 0) {
+      direction = event.clientX < window.innerWidth / 3 ? "prev" : "next";
     }
-    const dx = event.clientX - start.x;
-    const dy = event.clientY - start.y;
-    if (Math.abs(dx) > SWIPE_THRESHOLD && Math.abs(dx) > Math.abs(dy)) {
-      dx < 0 ? next() : prev();
-    } else if (event.clientX < window.innerWidth / 3) {
-      prev();
-    } else {
-      next();
+    isMouseDownRef.current = false;
+    if (direction) {
+      direction === "next" ? next() : prev();
     }
   };
 
@@ -983,7 +985,11 @@ const Presenter = ({
       onPointerDownCapture={onPointerDownCapture}
       onPointerDown={onPointerDown}
       onPointerUp={onPointerUp}
-      onPointerCancel={endDrawing}
+      onPointerCancel={(event) => {
+        if (!endDrawing(event) && event.pointerType === "touch") {
+          fingers.fingerCancel(event);
+        }
+      }}
       onContextMenu={(event) => event.preventDefault()}
     >
       {live ? (

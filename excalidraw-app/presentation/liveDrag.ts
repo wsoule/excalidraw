@@ -6,11 +6,15 @@ import {
 } from "@excalidraw/element";
 
 import type { ExcalidrawElement } from "@excalidraw/element/types";
+
 import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
+
+import { areFingersForNavigation } from "./fingerNavigation";
+
+import type { FingerNavigation } from "./fingerNavigation";
 
 /** how far (px on screen) a finger may miss a thing and still grab it */
 const GRAB_SLOP = 16;
-const SWIPE_THRESHOLD = 50;
 
 type Point = { x: number; y: number };
 
@@ -107,8 +111,9 @@ export const clampMove = (
 export const startLiveDrag = (
   api: ExcalidrawImperativeAPI,
   slideId: string,
-  /** swiped on an empty spot */
-  onSwipe: (direction: "next" | "prev") => void,
+  fingers: FingerNavigation,
+  /** tapped or swiped with a finger */
+  onNavigate: (direction: "next" | "prev") => void,
 ) => {
   let active: {
     pointerId: number;
@@ -161,8 +166,20 @@ export const startLiveDrag = (
       return;
     }
     event.stopPropagation();
+    if (event.pointerType === "pen") {
+      fingers.penUsed();
+      // (never stuck on a pointer whose end got lost)
+      finish();
+      active = null;
+    }
     if (active || event.button > 0) {
       return;
+    }
+    if (event.pointerType === "touch") {
+      fingers.fingerDown(event);
+      if (areFingersForNavigation()) {
+        return;
+      }
     }
     const elements = api.getSceneElements();
     const { scrollX, scrollY, zoom, offsetLeft, offsetTop } = api.getAppState();
@@ -216,21 +233,31 @@ export const startLiveDrag = (
   };
 
   const onPointerUp = (event: PointerEvent) => {
-    if (active?.pointerId !== event.pointerId) {
+    const isActive = active?.pointerId === event.pointerId;
+    if (!isActive && !isCanvas(event)) {
       return;
     }
     event.stopPropagation();
+    if (event.pointerType === "pen") {
+      fingers.penUsed();
+    } else if (event.pointerType === "touch") {
+      if (event.type === "pointercancel") {
+        fingers.fingerCancel(event);
+      } else {
+        const direction = fingers.fingerUp(event);
+        if (direction && !active?.draggable) {
+          onNavigate(direction);
+        }
+      }
+    }
+    if (!active || !isActive) {
+      return;
+    }
     if (active.draggable) {
       if (event.type === "pointerup") {
         updateMove(event);
       }
       finish();
-    } else if (event.type === "pointerup") {
-      const dx = event.clientX - active.start.x;
-      const dy = event.clientY - active.start.y;
-      if (Math.abs(dx) > SWIPE_THRESHOLD && Math.abs(dx) > Math.abs(dy)) {
-        onSwipe(dx < 0 ? "next" : "prev");
-      }
     }
     active = null;
   };

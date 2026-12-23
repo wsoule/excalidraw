@@ -55,7 +55,8 @@ declare global {
 
 const handler = () => window.webkit?.messageHandlers?.slides;
 
-export const isNativeHost = (): boolean => !!handler() && !!window.__SLIDES_DECK__;
+export const isNativeHost = (): boolean =>
+  !!handler() && !!window.__SLIDES_DECK__;
 
 const post = (message: HostMessage) => handler()?.postMessage(message);
 
@@ -79,7 +80,7 @@ const writeNow = () => {
   }
   const { elements, appState, files } = latest;
   latest = null;
-  const json = serializeAsJSON(elements, appState, files, "local");
+  const json = serializeAsJSON(elements, appState, files, "local", 0);
   if (json === lastSavedJSON) {
     return;
   }
@@ -93,7 +94,64 @@ const writeNow = () => {
   saveThumbnail();
 };
 
-const debouncedWrite = debounce(writeNow, 400);
+/**
+ * Saving a big deck takes long enough to make the pen stutter, so it waits
+ * for a pause, and never happens while something's being drawn. (Going to the
+ * background or closing the deck saves right away.)
+ */
+const SAVE_DELAY = 1500;
+/** drawing without a pause: save between two strokes at least this often */
+const SAVE_MAX_WAIT = 15_000;
+const THUMBNAIL_DELAY = 10_000;
+
+const pointersDown = new Set<number>();
+let unsavedSince = 0;
+
+const writeWhenIdle = () => {
+  if (pointersDown.size) {
+    debouncedWrite();
+    return;
+  }
+  unsavedSince = 0;
+  writeNow();
+};
+
+const debouncedWrite = debounce(writeWhenIdle, SAVE_DELAY);
+
+const flushWrite = () => {
+  debouncedWrite.cancel();
+  unsavedSince = 0;
+  writeNow();
+};
+
+const trackPointers = () => {
+  const options = { capture: true };
+  window.addEventListener(
+    "pointerdown",
+    (event) => {
+      // (a pen can't be down twice: its end got lost)
+      if (event.pointerType !== "touch") {
+        pointersDown.clear();
+      }
+      pointersDown.add(event.pointerId);
+      saveThumbnail.cancel();
+    },
+    options,
+  );
+  const onPointerEnd = (event: PointerEvent) => {
+    pointersDown.delete(event.pointerId);
+    if (
+      !pointersDown.size &&
+      unsavedSince &&
+      Date.now() - unsavedSince > SAVE_MAX_WAIT
+    ) {
+      // once the editor has finished the stroke
+      window.setTimeout(flushWrite);
+    }
+  };
+  window.addEventListener("pointerup", onPointerEnd, options);
+  window.addEventListener("pointercancel", onPointerEnd, options);
+};
 
 const renderThumbnail = async () => {
   if (!api) {
@@ -130,7 +188,7 @@ const renderThumbnail = async () => {
 
 const saveThumbnail = debounce(() => {
   renderThumbnail();
-}, 2000);
+}, THUMBNAIL_DELAY);
 
 export const nativeHost = {
   attach(excalidrawAPI: ExcalidrawImperativeAPI) {
@@ -142,13 +200,14 @@ export const nativeHost = {
     files: BinaryFiles,
   ) {
     latest = { elements, appState, files };
+    unsavedSince ||= Date.now();
     debouncedWrite();
   },
   flush() {
-    debouncedWrite.flush();
+    flushWrite();
   },
   async close() {
-    debouncedWrite.flush();
+    flushWrite();
     saveThumbnail.cancel();
     // the library shows it as soon as the editor closes
     await renderThumbnail();
@@ -210,6 +269,8 @@ export const installNativeHostHooks = () => {
     }
     return originalOpen(url as any, ...rest);
   }) as typeof window.open;
+
+  trackPointers();
 
   window.addEventListener("pagehide", () => nativeHost.flush());
   document.addEventListener("visibilitychange", () => {
