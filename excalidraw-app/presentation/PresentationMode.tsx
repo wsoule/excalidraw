@@ -13,6 +13,7 @@ import {
   isSlideReplayEnabled,
   renderSlideToSvgUrl,
 } from "./slides";
+import { startLiveDrag } from "./liveDrag";
 import { useLiveSlide } from "./liveSlide";
 import { useDrawingRecorder } from "./useDrawingRecorder";
 import { ReplaySlide } from "./ReplaySlide";
@@ -229,6 +230,13 @@ const Presenter = ({
   >(() => new Map());
   const live = liveOverrides.get(slideId) ?? isSlideLive(slides[index]);
   const liveRect = useLiveSlide(excalidrawAPI, live ? slides[index] : null);
+  useEffect(() => {
+    if (live && excalidrawAPI) {
+      return startLiveDrag(excalidrawAPI, slideId, (direction) =>
+        direction === "next" ? next() : prev(),
+      );
+    }
+  }, [live, excalidrawAPI, slideId, next, prev]);
   const slideInk = ink.get(slideId) ?? EMPTY_INK;
   // on a live slide, kept ink is on the canvas already (and can be dragged)
   const shownInk = useMemo(
