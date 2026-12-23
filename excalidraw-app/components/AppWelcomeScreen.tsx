@@ -5,6 +5,7 @@ import { WelcomeScreen } from "@excalidraw/excalidraw/index";
 import React from "react";
 
 import { isExcalidrawPlusSignedUser } from "../app_constants";
+import { isNativeHost } from "../data/nativeHost";
 
 export const AppWelcomeScreen: React.FC<{
   onCollabDialogOpen: () => any;
@@ -12,6 +13,19 @@ export const AppWelcomeScreen: React.FC<{
 }> = React.memo((props) => {
   const { t } = useI18n();
   let headingContent;
+
+  if (isNativeHost()) {
+    return (
+      <WelcomeScreen>
+        <WelcomeScreen.Hints.ToolbarHint />
+        <WelcomeScreen.Center>
+          <WelcomeScreen.Center.Heading>
+            Start drawing. Everything is saved on this iPad.
+          </WelcomeScreen.Center.Heading>
+        </WelcomeScreen.Center>
+      </WelcomeScreen>
+    );
+  }
 
   if (isExcalidrawPlusSignedUser) {
     headingContent = t("welcomeScreen.app.center_heading_plus")

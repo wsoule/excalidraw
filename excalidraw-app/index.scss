@@ -148,3 +148,12 @@
     background: var(--button-hover-bg);
   }
 }
+
+// inside the iPad app: links to excalidraw's website, docs and libraries
+// (installing a library can't come back to the app)
+.native-host .excalidraw {
+  .HelpDialog__header,
+  .library-menu-browse-button {
+    display: none;
+  }
+}

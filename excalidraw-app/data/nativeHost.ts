@@ -271,6 +271,7 @@ export const installNativeHostHooks = () => {
   }) as typeof window.open;
 
   trackPointers();
+  document.documentElement.classList.add("native-host");
 
   window.addEventListener("pagehide", () => nativeHost.flush());
   document.addEventListener("visibilitychange", () => {
