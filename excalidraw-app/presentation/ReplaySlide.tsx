@@ -17,6 +17,8 @@ export const ReplaySlide = ({
   controllerRef,
   label,
   onError,
+  onReady,
+  hidden = false,
   finished = false,
 }: {
   slide: Slide;
@@ -25,12 +27,17 @@ export const ReplaySlide = ({
   controllerRef: React.MutableRefObject<ReplayController | null>;
   label: string;
   onError: () => void;
+  /** there's something to see */
+  onReady?: () => void;
+  hidden?: boolean;
   /** show the end of the replay (now, or as soon as it's loaded) */
   finished?: boolean;
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const finishedRef = useRef(finished);
   finishedRef.current = finished;
+  const onReadyRef = useRef(onReady);
+  onReadyRef.current = onReady;
 
   useEffect(() => {
     let cancelled = false;
@@ -55,9 +62,11 @@ export const ReplaySlide = ({
         );
         if (finishedRef.current) {
           replay.seek(Infinity);
+          onReadyRef.current?.();
           return;
         }
         replay.seek(0);
+        onReadyRef.current?.();
 
         let playing = true;
         const startTime = performance.now();
@@ -116,7 +125,9 @@ export const ReplaySlide = ({
   return (
     <div
       ref={containerRef}
-      className="presentation-mode__slide presentation-mode__slide--replay"
+      className={`presentation-mode__slide presentation-mode__slide--replay${
+        hidden ? " presentation-mode__slide--hidden" : ""
+      }`}
       role="img"
       aria-label={label}
     />

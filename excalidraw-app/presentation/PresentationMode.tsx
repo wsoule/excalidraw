@@ -226,8 +226,24 @@ const Presenter = ({
   const [liveOverrides, setLiveOverrides] = useState<
     ReadonlyMap<string, boolean>
   >(() => new Map());
-  const live = liveOverrides.get(slideId) ?? isSlideLive(slides[index]);
-  const liveRect = useLiveSlide(excalidrawAPI, live ? slides[index] : null);
+  const isLive = (slide: Slide | undefined) =>
+    !!slide && (liveOverrides.get(slide.id) ?? isSlideLive(slide));
+  const live = isLive(slides[index]);
+  // what's on screen, which isn't the current slide until that one is ready
+  const [shown, setShown] = useState<{
+    view: string;
+    /** the slide's picture */
+    url: string | null;
+  } | null>(null);
+  const isLiveShown = !!shown?.view.startsWith("live:");
+  const liveRect = useLiveSlide(
+    excalidrawAPI,
+    live
+      ? slides[index]
+      : // get the one next to this slide ready (once the canvas is covered)
+        (!isLiveShown && [slides[index + 1], slides[index - 1]].find(isLive)) ||
+          null,
+  );
   const [fingers] = useState(() => new FingerNavigation());
   useEffect(() => {
     if (live && excalidrawAPI) {
@@ -459,26 +475,27 @@ const Presenter = ({
   useEffect(() => {
     let cancelled = false;
     const created: string[] = [];
-    const indices = [...slides.keys()];
-    const order = [
-      ...indices.slice(startIndex),
-      ...indices.slice(0, startIndex),
-    ];
+    // (a repeated slide is rendered once)
+    const order = new Map(
+      [...slides.slice(startIndex), ...slides.slice(0, startIndex)].map(
+        (slide) => [slide.id, slide],
+      ),
+    );
 
     (async () => {
-      for (const slideIndex of order) {
+      for (const slide of order.values()) {
         try {
-          const url = await renderSlideToSvgUrl(slides[slideIndex], input);
+          const url = await renderSlideToSvgUrl(slide, input);
           if (cancelled) {
             URL.revokeObjectURL(url);
             break;
           }
           created.push(url);
-          setUrls((prevUrls) => {
-            const nextUrls = [...prevUrls];
-            nextUrls[slideIndex] = url;
-            return nextUrls;
-          });
+          setUrls((prevUrls) =>
+            prevUrls.map((prevUrl, i) =>
+              slides[i].id === slide.id ? url : prevUrl,
+            ),
+          );
         } catch (error) {
           console.error(error);
         }
@@ -493,6 +510,8 @@ const Presenter = ({
 
   // things moved on a live slide: update its picture (overview, or when it's
   // no longer live)
+  // (pictures from before that, with things where they were)
+  const [outdatedUrls] = useState(() => new Set<string>());
   const refreshedUrlsRef = useRef<string[]>([]);
   useEffect(
     () => () =>
@@ -509,17 +528,22 @@ const Presenter = ({
       if (!slide) {
         return;
       }
+      let url: string | null = null;
       try {
-        const url = await renderSlideToSvgUrl(slide, freshInput);
+        url = await renderSlideToSvgUrl(slide, freshInput);
         refreshedUrlsRef.current.push(url);
-        setUrls((prevUrls) =>
-          prevUrls.map((prevUrl, i) => (slides[i].id === id ? url : prevUrl)),
-        );
       } catch (error) {
         console.error(error);
+        // better than nothing
+        outdatedUrls.clear();
       }
+      setUrls((prevUrls) =>
+        prevUrls.map((prevUrl, i) =>
+          slides[i].id === id ? url ?? prevUrl : prevUrl,
+        ),
+      );
     },
-    [excalidrawAPI, slides],
+    [excalidrawAPI, slides, outdatedUrls],
   );
   useEffect(() => {
     if (live) {
@@ -877,6 +901,36 @@ const Presenter = ({
   // the A/✎ switch turns it off for all slides; the sidebar per slide
   const canReplay = animate && isSlideReplayEnabled(slides[index]);
 
+  // what's on screen: the slide before stays until this one can be seen, so
+  // nothing flashes in between
+  const replaying = !live && canReplay && visit.play;
+  const [loadedUrls, setLoadedUrls] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const replayView = `replay:${index}:${visit.token}`;
+  const [readyReplay, setReadyReplay] = useState<string | null>(null);
+  const view = live ? `live:${slideId}` : replaying ? replayView : url;
+  const isViewReady = live
+    ? liveRect?.slideId === slideId
+    : replaying
+    ? readyReplay === replayView
+    : !!url && loadedUrls.has(url) && !outdatedUrls.has(url);
+  if (live && url) {
+    outdatedUrls.add(url);
+  }
+  if (view && isViewReady && shown?.view !== view) {
+    setShown({ view, url });
+  }
+  const isReplayShown = replaying && shown?.view === replayView;
+  // (a replay that's gone already: its slide's picture)
+  const shownUrl = isLiveShown || isReplayShown ? null : shown?.url ?? null;
+  // pictures of the slides around are loaded ahead
+  const pictures = new Set(
+    [shownUrl, url, urls[index + 1], urls[index - 1]].filter(
+      (url): url is string => !!url,
+    ),
+  );
+
   // presenting to the people in the live-collaboration room (if any)
   const sessionId = useMemo(() => randomId(), []);
   const presentationState = useMemo<PresentationState>(
@@ -972,9 +1026,9 @@ const Presenter = ({
           : " presentation-mode--idle"
       }${clean ? " presentation-mode--clean" : ""}${
         tool ? " presentation-mode--drawing" : ""
-      }${
-        // see-through: touches reach the canvas unless the pen/laser is on
-        live ? " presentation-mode--live" : ""
+      }${isLiveShown ? " presentation-mode--see-through" : ""}${
+        // touches reach the canvas unless the pen/laser is on
+        live && isLiveShown ? " presentation-mode--live" : ""
       }`}
       tabIndex={-1}
       role="dialog"
@@ -992,36 +1046,51 @@ const Presenter = ({
       }}
       onContextMenu={(event) => event.preventDefault()}
     >
-      {live ? (
-        liveRect && (
-          <div
-            className="presentation-mode__live-mask"
-            style={{
-              left: liveRect.x,
-              top: liveRect.y,
-              width: liveRect.width,
-              height: liveRect.height,
+      {isLiveShown && liveRect && (
+        <div
+          className="presentation-mode__live-mask"
+          style={{
+            left: liveRect.x,
+            top: liveRect.y,
+            width: liveRect.width,
+            height: liveRect.height,
+          }}
+        />
+      )}
+      {[...pictures].map((pictureUrl) => {
+        const isShown = shownUrl === pictureUrl;
+        return (
+          <img
+            key={pictureUrl}
+            className={`presentation-mode__slide${
+              isShown ? "" : " presentation-mode__slide--hidden"
+            }`}
+            src={pictureUrl}
+            alt={isShown ? slides[index].name || `Slide ${index + 1}` : ""}
+            aria-hidden={!isShown}
+            draggable={false}
+            onLoad={async (event) => {
+              // loaded isn't enough: painting it must not take a while either
+              await event.currentTarget.decode().catch(() => {});
+              setLoadedUrls((prev) => new Set(prev).add(pictureUrl));
             }}
           />
-        )
-      ) : canReplay && visit.play ? (
+        );
+      })}
+      {replaying && (
         <ReplaySlide
-          key={`${index}:${visit.token}`}
+          key={replayView}
           slide={slides[index]}
           input={input}
           getSvg={getReplaySvg}
           controllerRef={replayRef}
           label={slides[index].name || `Slide ${index + 1}`}
           onError={onReplayError}
+          onReady={() => setReadyReplay(replayView)}
+          hidden={!isReplayShown}
         />
-      ) : url ? (
-        <img
-          className="presentation-mode__slide"
-          src={url}
-          alt={slides[index].name || `Slide ${index + 1}`}
-          draggable={false}
-        />
-      ) : (
+      )}
+      {!shown && (
         <div className="presentation-mode__loading">Loading slide…</div>
       )}
 

@@ -15,11 +15,13 @@
     cursor: none;
   }
 
-  // a live slide is the editor's canvas underneath: see-through, and
+  // a live slide is the editor's canvas underneath
+  &--see-through {
+    background: transparent;
+  }
+
   // touches go to the canvas (drag things) unless the pen/laser is on
   &--live {
-    background: transparent;
-
     &:not(.presentation-mode--drawing) {
       pointer-events: none;
     }
@@ -38,10 +40,17 @@
   }
 
   &__slide {
+    position: absolute;
+    inset: 0;
     width: 100%;
     height: 100%;
     object-fit: contain;
     pointer-events: none;
+
+    // getting ready behind what's shown
+    &--hidden {
+      opacity: 0;
+    }
 
     &--replay svg {
       display: block;

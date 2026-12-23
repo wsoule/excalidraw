@@ -11,6 +11,7 @@ import type { Slide } from "./slides";
 const LIVE_BODY_CLASS = "presentation-live";
 
 export type ScreenRect = {
+  slideId: string;
   x: number;
   y: number;
   width: number;
@@ -40,6 +41,7 @@ const getScreenRect = (
   }
   const { scrollX, scrollY, zoom, offsetLeft, offsetTop } = api.getAppState();
   return {
+    slideId: frameId,
     x: (frame.x + scrollX) * zoom.value + offsetLeft,
     y: (frame.y + scrollY) * zoom.value + offsetTop,
     width: frame.width * zoom.value,
@@ -52,9 +54,13 @@ const getScreenRect = (
  * presenter, which turns see-through), locked to the slide's frame, so
  * things on it can be dragged and the changes are part of the drawing.
  *
- * Returns where the slide is on screen (to black out everything around it),
- * or null when the current slide isn't live. Restores the editor's view
- * when the presentation ends.
+ * `slide` is the live slide shown now or next to it: moving the canvas takes a
+ * few frames, so it's done ahead, behind the picture of the current slide. It
+ * stays there (`null` changes nothing) until another one is needed.
+ *
+ * Returns which slide the canvas is ready to show and where it is on screen
+ * (to black out everything around it). Restores the editor's view when the
+ * presentation ends.
  */
 export const useLiveSlide = (
   api: ExcalidrawImperativeAPI | null,
@@ -62,7 +68,10 @@ export const useLiveSlide = (
 ): ScreenRect | null => {
   const [rect, setRect] = useState<ScreenRect | null>(null);
   const savedRef = useRef<SavedView | null>(null);
-  const slideId = slide?.id ?? null;
+  const [slideId, setSlideId] = useState<string | null>(null);
+  if (slide && slide.id !== slideId) {
+    setSlideId(slide.id);
+  }
 
   // the view as it was before presenting, restored at the end
   useEffect(() => {
@@ -80,15 +89,7 @@ export const useLiveSlide = (
   }, [api]);
 
   useLayoutEffect(() => {
-    if (!api) {
-      return;
-    }
-    if (!slideId) {
-      document.body.classList.remove(LIVE_BODY_CLASS);
-      if (savedRef.current) {
-        api.updateScene({ appState: { scrollConstraints: null } });
-      }
-      setRect(null);
+    if (!api || !slideId) {
       return;
     }
 
@@ -136,11 +137,14 @@ export const useLiveSlide = (
         animation: false,
         lock: { scroll: true, zoom: true, overscroll: false },
       });
-      requestAnimationFrame(() => {
-        if (!cancelled) {
-          setRect(getScreenRect(api, slideId));
-        }
-      });
+      // the editor renders in the next frame; ready once that's done
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          if (!cancelled) {
+            setRect(getScreenRect(api, slideId));
+          }
+        }),
+      );
     });
 
     const onResize = () => {
@@ -161,5 +165,5 @@ export const useLiveSlide = (
     };
   }, [api, slideId]);
 
-  return slideId ? rect : null;
+  return rect;
 };
