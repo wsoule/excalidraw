@@ -24,7 +24,8 @@
       pointer-events: none;
     }
 
-    .presentation-mode__controls {
+    .presentation-mode__controls,
+    .presentation-mode__overview {
       pointer-events: auto;
     }
   }
@@ -120,36 +121,48 @@
   }
 
   &__controls {
-    max-width: calc(100vw - 2rem);
-    flex-wrap: wrap;
-    justify-content: center;
     position: absolute;
-    bottom: max(1rem, env(safe-area-inset-bottom));
+    // in the black bar under a 16:9 slide on an iPad
+    bottom: max(0.5rem, env(safe-area-inset-bottom));
     left: 50%;
     transform: translateX(-50%);
-    display: flex;
-    align-items: center;
-    gap: 0.25rem;
-    padding: 0.25rem;
-    border-radius: 999px;
-    background: rgba(30, 30, 30, 0.85);
+    width: max-content;
+    max-width: calc(100vw - 1rem);
+    z-index: 3;
     color: #fff;
     font-family: system-ui, sans-serif;
     transition: opacity 0.3s;
 
     button {
-      width: 2.5rem;
-      height: 2.5rem;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.375rem;
+      min-width: 2.75rem;
+      height: 2.75rem;
+      padding: 0 0.625rem;
       border: 0;
-      border-radius: 999px;
+      border-radius: 0.75rem;
       background: transparent;
       color: inherit;
-      font-size: 1.5rem;
-      line-height: 1;
+      font: inherit;
+      font-size: 0.9375rem;
       cursor: pointer;
+      touch-action: manipulation;
 
-      &:hover:not(:disabled) {
-        background: rgba(255, 255, 255, 0.15);
+      &:active:not(:disabled) {
+        background: rgba(255, 255, 255, 0.25);
+      }
+
+      @media (hover: hover) {
+        &:hover:not(:disabled):not([aria-pressed="true"]) {
+          background: rgba(255, 255, 255, 0.12);
+        }
+      }
+
+      &:focus-visible {
+        outline: 2px solid #fff;
+        outline-offset: -2px;
       }
 
       &:disabled {
@@ -159,37 +172,167 @@
     }
   }
 
-  &__exit,
-  &__text-button {
-    font-size: 1rem !important;
-  }
-
-  &__text-button[aria-pressed="false"] {
-    opacity: 0.5;
+  &__bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 0.125rem;
+    padding: 0.25rem;
+    border-radius: 1rem;
+    background: rgba(36, 36, 36, 0.94);
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
   }
 
   &__divider {
     width: 1px;
     height: 1.5rem;
     margin: 0 0.25rem;
-    background: rgba(255, 255, 255, 0.25);
+    background: rgba(255, 255, 255, 0.2);
   }
 
-  &__controls &__pill {
-    width: auto;
-    padding: 0 0.75rem;
-    font-size: 0.875rem;
+  &__counter span {
+    min-width: 3.25rem;
+    font-variant-numeric: tabular-nums;
+  }
 
-    &[aria-pressed="true"] {
-      background: #e03131;
+  &__controls &__tool[aria-pressed="true"] {
+    background: #fff;
+    color: #1e1e1e;
+  }
+
+  &__controls &__record {
+    background: #e03131;
+    font-variant-numeric: tabular-nums;
+  }
+
+  &__ink-tools {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  &__controls &__color {
+    min-width: 2.25rem;
+    padding: 0;
+
+    i {
+      width: 1.25rem;
+      height: 1.25rem;
+      border-radius: 50%;
+      border: 2px solid rgba(255, 255, 255, 0.45);
+    }
+
+    &[aria-pressed="true"] i {
+      border-color: #fff;
+      box-shadow: 0 0 0 2px #fff;
     }
   }
 
-  &__counter {
-    min-width: 4rem;
-    text-align: center;
-    font-size: 0.9rem;
-    font-variant-numeric: tabular-nums;
+  &__backdrop {
+    position: fixed;
+    // the controls are transformed, so "fixed" is relative to them
+    inset: -200vmax;
+  }
+
+  &__menu {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 0.5rem);
+    width: min(22rem, calc(100vw - 1rem));
+    padding: 0.375rem;
+    border-radius: 1rem;
+    background: #242424;
+    box-shadow: 0 4px 24px rgba(0, 0, 0, 0.5);
+
+    button {
+      width: 100%;
+      height: auto;
+      min-height: 3.25rem;
+      justify-content: space-between;
+      text-align: left;
+    }
+
+    small {
+      display: block;
+      margin-top: 0.125rem;
+      color: #b8b8b8;
+      font-size: 0.8125rem;
+    }
+  }
+
+  &__overview {
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-y;
+    padding: 4rem 1.5rem 2rem;
+    background: #161616;
+    color: #fff;
+    font-family: system-ui, sans-serif;
+    cursor: default;
+  }
+
+  &__overview-close {
+    position: fixed;
+    top: max(0.75rem, env(safe-area-inset-top));
+    right: 1rem;
+    z-index: 1;
+    display: grid;
+    place-items: center;
+    width: 2.75rem;
+    height: 2.75rem;
+    border: 0;
+    border-radius: 0.75rem;
+    background: #333;
+    color: #fff;
+    cursor: pointer;
+  }
+
+  &__grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr));
+    gap: 1.25rem 1rem;
+
+    button {
+      padding: 0;
+      border: 0;
+      background: none;
+      color: inherit;
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
+    }
+
+    [aria-current="true"] .presentation-mode__thumb {
+      outline: 3px solid #4dabf7;
+      outline-offset: 2px;
+    }
+  }
+
+  &__thumb {
+    display: block;
+    aspect-ratio: 16 / 9;
+    border-radius: 0.375rem;
+    overflow: hidden;
+    background: #000;
+
+    img {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+  }
+
+  &__thumb-label {
+    display: block;
+    margin-top: 0.375rem;
+    font-size: 0.875rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   &--idle &__controls {

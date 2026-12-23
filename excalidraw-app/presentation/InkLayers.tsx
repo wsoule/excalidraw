@@ -91,6 +91,7 @@ export const InkLayer = ({
   onStroke,
   onDraft,
   remoteDraft,
+  color,
 }: {
   slide: Slide;
   strokes: readonly InkStroke[];
@@ -101,6 +102,8 @@ export const InkLayer = ({
   onDraft?: (stroke: InkStroke | null) => void;
   /** a stroke being drawn by the presenter (when following) */
   remoteDraft?: InkStroke | null;
+  /** of new strokes */
+  color?: string;
 }) => {
   const svgRef = useRef<SVGSVGElement>(null);
   const [draft, setDraft] = useState<InkStroke | null>(null);
@@ -140,6 +143,7 @@ export const InkLayer = ({
             pressure: event.pressure,
             strokeWidth: INK_SCREEN_WIDTH * scale,
             now: Date.now(),
+            color,
           }),
         );
       },

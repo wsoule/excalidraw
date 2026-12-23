@@ -27,6 +27,14 @@ export type InkStroke = {
 
 export const INK_COLOR = "#e03131";
 
+/** the pen's colors while presenting */
+export const INK_COLORS = [
+  { name: "Red", color: INK_COLOR },
+  { name: "Blue", color: "#1971c2" },
+  { name: "Green", color: "#2f9e44" },
+  { name: "Black", color: "#1e1e1e" },
+] as const;
+
 export const startInkStroke = (opts: {
   x: number;
   y: number;
@@ -34,6 +42,7 @@ export const startInkStroke = (opts: {
   pressure: number;
   strokeWidth: number;
   now: number;
+  color?: string;
 }): InkStroke => {
   // same as the editor's freedraw tool
   const simulatePressure = opts.pressure === 0.5;
@@ -42,7 +51,7 @@ export const startInkStroke = (opts: {
       type: "freedraw",
       x: opts.x,
       y: opts.y,
-      strokeColor: INK_COLOR,
+      strokeColor: opts.color ?? INK_COLOR,
       strokeWidth: opts.strokeWidth,
       roughness: 0,
       roundness: null,

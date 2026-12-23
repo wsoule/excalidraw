@@ -25,7 +25,8 @@ import {
 
 import { InkLayer, LaserLayer } from "./InkLayers";
 
-import { keepInk } from "./inkStrokes";
+import { INK_COLOR, keepInk } from "./inkStrokes";
+import { PresenterToolbar, SlideOverview } from "./PresenterToolbar";
 import {
   PresentationRecorder,
   formatDuration,
@@ -222,9 +223,21 @@ const Presenter = ({
   const slideId = slides[index].id;
   // live: the real canvas, so things on the slide can be dragged
   const excalidrawAPI = useExcalidrawAPI();
-  const live = isSlideLive(slides[index]);
+  // (set in the sidebar, or with Move while presenting)
+  const [liveOverrides, setLiveOverrides] = useState<
+    ReadonlyMap<string, boolean>
+  >(() => new Map());
+  const live = liveOverrides.get(slideId) ?? isSlideLive(slides[index]);
   const liveRect = useLiveSlide(excalidrawAPI, live ? slides[index] : null);
   const slideInk = ink.get(slideId) ?? EMPTY_INK;
+  // on a live slide, kept ink is on the canvas already (and can be dragged)
+  const shownInk = useMemo(
+    () => (live ? slideInk.filter((stroke) => !stroke.kept) : slideInk),
+    [live, slideInk],
+  );
+  const [inkColor, setInkColor] = useState<string>(INK_COLOR);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [overviewOpen, setOverviewOpen] = useState(false);
   const hasUnkeptInk = slideInk.some((stroke) => !stroke.kept);
 
   const updateSlideInk = useCallback(
@@ -257,6 +270,19 @@ const Presenter = ({
       return nextTool;
     });
   }, []);
+  const toggleMove = useCallback(() => {
+    // from the pen/laser back to moving, or on/off
+    const nextLive = live && tool ? true : !live;
+    setTool(null);
+    setLiveOverrides((prev) => new Map(prev).set(slideId, nextLive));
+  }, [live, tool, slideId]);
+  // coming to a live slide: ready to drag, whatever was used before
+  useEffect(() => {
+    if (live) {
+      setTool(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visit.token]);
   const addStroke = useCallback(
     (stroke: InkStroke) => updateSlideInk((strokes) => [...strokes, stroke]),
     [updateSlideInk],
@@ -458,6 +484,51 @@ const Presenter = ({
     };
   }, [slides, input, startIndex]);
 
+  // things moved on a live slide: update its picture (overview, or when it's
+  // no longer live)
+  const refreshedUrlsRef = useRef<string[]>([]);
+  useEffect(
+    () => () =>
+      refreshedUrlsRef.current.forEach((url) => URL.revokeObjectURL(url)),
+    [],
+  );
+  const refreshSlide = useCallback(
+    async (id: string) => {
+      if (!excalidrawAPI) {
+        return;
+      }
+      const freshInput = getSlideRenderInput(excalidrawAPI);
+      const slide = getSlides(freshInput.elements).find((s) => s.id === id);
+      if (!slide) {
+        return;
+      }
+      try {
+        const url = await renderSlideToSvgUrl(slide, freshInput);
+        refreshedUrlsRef.current.push(url);
+        setUrls((prevUrls) =>
+          prevUrls.map((prevUrl, i) => (slides[i].id === id ? url : prevUrl)),
+        );
+      } catch (error) {
+        console.error(error);
+      }
+    },
+    [excalidrawAPI, slides],
+  );
+  useEffect(() => {
+    if (live) {
+      return () => {
+        refreshSlide(slideId);
+      };
+    }
+  }, [live, slideId, refreshSlide]);
+  const openOverview = useCallback(() => {
+    setMenuOpen(false);
+    setOverviewOpen(true);
+    if (live) {
+      refreshSlide(slideId);
+    }
+  }, [live, slideId, refreshSlide]);
+
   // leaving fullscreen with Esc ends the presentation, but on a touchscreen
   // it keeps going in the window: iPadOS leaves fullscreen on any quick
   // downward swipe (a native gesture pages can't prevent), which is easy to
@@ -518,11 +589,7 @@ const Presenter = ({
       return;
     }
     const onTouchStart = (event: TouchEvent) => {
-      if (
-        !(event.target as Element | null)?.closest?.(
-          ".presentation-mode__controls",
-        )
-      ) {
+      if (!(event.target as Element | null)?.closest?.("[data-presenter-ui]")) {
         event.preventDefault();
       }
     };
@@ -588,6 +655,12 @@ const Presenter = ({
         case "l":
           toggleTool("laser");
           break;
+        case "m":
+          toggleMove();
+          break;
+        case "g":
+          overviewOpen ? setOverviewOpen(false) : openOverview();
+          break;
         case "e":
           clearInk();
           break;
@@ -604,7 +677,12 @@ const Presenter = ({
           toggleRecording();
           break;
         case "Escape":
-          onExit();
+          if (overviewOpen || menuOpen) {
+            setOverviewOpen(false);
+            setMenuOpen(false);
+          } else {
+            onExit();
+          }
           break;
         default:
           handled = false;
@@ -623,6 +701,10 @@ const Presenter = ({
     replay,
     toggleAnimate,
     toggleTool,
+    toggleMove,
+    openOverview,
+    overviewOpen,
+    menuOpen,
     clearInk,
     undoInk,
     keepSlideInk,
@@ -870,7 +952,12 @@ const Presenter = ({
       className={`presentation-mode${
         // keep the cursor while drawing/pointing, and the controls while
         // recording
-        controlsVisible || tool || live || recordingStart !== null
+        controlsVisible ||
+        tool ||
+        live ||
+        menuOpen ||
+        overviewOpen ||
+        recordingStart !== null
           ? ""
           : " presentation-mode--idle"
       }${clean ? " presentation-mode--clean" : ""}${
@@ -927,7 +1014,8 @@ const Presenter = ({
       <InkLayer
         key={slideId}
         slide={slides[index]}
-        strokes={slideInk}
+        strokes={shownInk}
+        color={inkColor}
         inputRef={inkInputRef}
         onStroke={addStroke}
         onDraft={onDraft}
@@ -967,145 +1055,64 @@ const Presenter = ({
 
       <div
         className="presentation-mode__controls"
+        data-presenter-ui
         onPointerDown={(event) => event.stopPropagation()}
         onPointerUp={(event) => {
           event.stopPropagation();
           showControls();
         }}
       >
-        <button
-          type="button"
-          onClick={prev}
-          disabled={index === 0}
-          aria-label="Previous slide"
-          title="Previous (←)"
-        >
-          ‹
-        </button>
-        <span className="presentation-mode__counter">
-          {index + 1} / {slides.length}
-        </span>
-        <button
-          type="button"
-          onClick={next}
-          disabled={index === slides.length - 1}
-          aria-label="Next slide"
-          title="Next (→ / Space)"
-        >
-          ›
-        </button>
-        <button
-          type="button"
-          className="presentation-mode__text-button"
-          onClick={replay}
-          disabled={!canReplay}
-          aria-label="Replay drawing"
-          title="Replay drawing (R)"
-        >
-          ↻
-        </button>
-        <button
-          type="button"
-          className="presentation-mode__text-button"
-          onClick={toggleAnimate}
-          aria-pressed={animate}
-          aria-label="Animate drawing"
-          title={`Animate drawing: ${animate ? "on" : "off"} (A)`}
-        >
-          ✎
-        </button>
-        <span className="presentation-mode__divider" />
-        <button
-          type="button"
-          className="presentation-mode__pill"
-          onClick={() => toggleTool("pen")}
-          aria-pressed={tool === "pen"}
-          title="Pen: draw on the slide with a finger or mouse (D). The Apple Pencil always draws; double-tap the screen with it to switch pen ↔ laser."
-        >
-          Pen
-        </button>
-        <button
-          type="button"
-          className="presentation-mode__pill"
-          onClick={() => toggleTool("laser")}
-          aria-pressed={tool === "laser"}
-          title="Laser pointer (L). Double-tap the screen with the Apple Pencil to switch pen ↔ laser."
-        >
-          Laser
-        </button>
-        {hasUnkeptInk && (
-          <>
-            <button
-              type="button"
-              className="presentation-mode__pill"
-              onClick={clearInk}
-              title="Clear this slide's ink (E; Ctrl+Z undoes a stroke)"
-            >
-              Clear
-            </button>
-            <button
-              type="button"
-              className="presentation-mode__pill"
-              onClick={keepSlideInk}
-              title="Save this slide's ink into the drawing (K)"
-            >
-              Keep
-            </button>
-          </>
-        )}
-        <span className="presentation-mode__divider" />
-        <button
-          type="button"
-          className="presentation-mode__pill"
-          onClick={toggleClean}
-          title="Clean mode: hide the controls, for screen recording (C). Double-tap the top-right corner to bring them back."
-        >
-          Clean
-        </button>
-        <button
-          type="button"
-          className="presentation-mode__pill"
-          onClick={sync}
-          title="Sync: flash and chirp, to line up with your camera recording (S)"
-        >
-          Sync
-        </button>
-        <button
-          type="button"
-          className="presentation-mode__pill presentation-mode__record"
-          onClick={toggleRecording}
-          aria-pressed={recordingStart !== null}
-          title={
-            recordingStart === null
-              ? "Record the presentation, to export it as a video later (Shift+R). Starts with a sync chirp."
-              : "Stop recording (Shift+R)"
+        <PresenterToolbar
+          index={index}
+          count={slides.length}
+          onPrev={prev}
+          onNext={next}
+          onOverview={openOverview}
+          onExit={onExit}
+          tool={tool}
+          onTool={toggleTool}
+          moving={live}
+          onMove={toggleMove}
+          inkColor={inkColor}
+          onInkColor={(color) => {
+            setInkColor(color);
+            setPencilTool("pen");
+            setTool("pen");
+          }}
+          hasInk={hasUnkeptInk}
+          onUndo={undoInk}
+          onClear={clearInk}
+          onKeep={keepSlideInk}
+          menuOpen={menuOpen}
+          onMenu={setMenuOpen}
+          canReplay={canReplay && !live}
+          onReplay={replay}
+          animate={animate}
+          onAnimate={toggleAnimate}
+          onClean={toggleClean}
+          onSync={sync}
+          recordingTime={
+            recordingStart === null ? null : performance.now() - recordingStart
           }
-        >
-          {recordingStart === null
-            ? "● Rec"
-            : `■ ${formatDuration(performance.now() - recordingStart)}`}
-        </button>
-        {!isFullscreen && isFullscreenSupported() && (
-          <button
-            type="button"
-            className="presentation-mode__text-button"
-            onClick={enterFullscreen}
-            aria-label="Fullscreen"
-            title="Fullscreen"
-          >
-            ⛶
-          </button>
-        )}
-        <button
-          type="button"
-          className="presentation-mode__exit"
-          onClick={onExit}
-          aria-label="Exit presentation"
-          title="Exit (Esc)"
-        >
-          ✕
-        </button>
+          onRecord={toggleRecording}
+          onFullscreen={
+            !isFullscreen && isFullscreenSupported() ? enterFullscreen : null
+          }
+        />
       </div>
+
+      {overviewOpen && (
+        <SlideOverview
+          slides={slides}
+          urls={urls}
+          index={index}
+          onSelect={(slideIndex) => {
+            setOverviewOpen(false);
+            goTo(slideIndex);
+          }}
+          onClose={() => setOverviewOpen(false)}
+        />
+      )}
     </div>
   );
 };

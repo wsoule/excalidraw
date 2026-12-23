@@ -159,31 +159,33 @@ export const PresentationFollower = ({
       )}
 
       <div className="presentation-mode__controls">
-        <span className="presentation-mode__following">
-          {getPresenterName(remote)} is presenting
-        </span>
-        <span className="presentation-mode__counter">
-          {state.slideNumber} / {state.slideCount}
-        </span>
-        <button
-          type="button"
-          className="presentation-mode__pill"
-          onClick={enterFullscreen}
-          title="Fullscreen"
-        >
-          Fullscreen
-        </button>
-        <button
-          type="button"
-          className="presentation-mode__pill"
-          onClick={() => {
-            exitFullscreen();
-            onLeave();
-          }}
-          title="Stop watching (Esc)"
-        >
-          Leave
-        </button>
+        <div className="presentation-mode__bar">
+          <span className="presentation-mode__following">
+            {getPresenterName(remote)} is presenting
+          </span>
+          <span className="presentation-mode__counter">
+            {state.slideNumber} / {state.slideCount}
+          </span>
+          <button
+            type="button"
+            className="presentation-mode__pill"
+            onClick={enterFullscreen}
+            title="Fullscreen"
+          >
+            Fullscreen
+          </button>
+          <button
+            type="button"
+            className="presentation-mode__pill"
+            onClick={() => {
+              exitFullscreen();
+              onLeave();
+            }}
+            title="Stop watching (Esc)"
+          >
+            Leave
+          </button>
+        </div>
       </div>
     </div>
   );

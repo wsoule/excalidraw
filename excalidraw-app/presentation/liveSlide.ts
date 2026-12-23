@@ -1,13 +1,21 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
-import type { AppState, ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
+import type {
+  AppState,
+  ExcalidrawImperativeAPI,
+} from "@excalidraw/excalidraw/types";
 
 import type { Slide } from "./slides";
 
 /** body class while a live slide is shown: hides the editor's UI */
 const LIVE_BODY_CLASS = "presentation-live";
 
-export type ScreenRect = { x: number; y: number; width: number; height: number };
+export type ScreenRect = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
 
 type SavedView = Pick<
   AppState,
@@ -24,7 +32,9 @@ const getScreenRect = (
   api: ExcalidrawImperativeAPI,
   frameId: string,
 ): ScreenRect | null => {
-  const frame = api.getSceneElements().find((element) => element.id === frameId);
+  const frame = api
+    .getSceneElements()
+    .find((element) => element.id === frameId);
   if (!frame) {
     return null;
   }

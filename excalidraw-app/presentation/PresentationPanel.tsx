@@ -369,16 +369,17 @@ export const PresentationPanel = () => {
       {!!slides.length && (
         <p className="presentation-panel__hint">
           While presenting: → / Space / tap right for next, ← / tap left for
-          previous, Esc to exit. + shows any slide (again) after that one, so you
-          can come back to the same slide, like a tier list, between others.
+          previous, Esc to exit. + shows any slide (again) after that one, so
+          you can come back to the same slide, like a tier list, between others.
           ✋ Live slides are the real canvas while presenting: drag things on
-          them and they stay moved (‹ › or arrow keys to change slides). ✎ slides replay how they were drawn (R to
-          replay, A to turn off for all); select elements to choose which ones
-          animate. The Apple Pencil always draws (double-tap the screen with it
-          to switch pen ↔ laser); D / L turn on the pen / laser for a finger or
-          mouse. C clean mode (for screen recording), S sync chirp, Shift+R
-          record. Slide order and these settings are saved inside the drawing,
-          so they travel with the .excalidraw file.
+          them and they stay moved (‹ › or arrow keys to change slides). ✎
+          slides replay how they were drawn (R to replay, A to turn off for
+          all); select elements to choose which ones animate. The Apple Pencil
+          always draws (double-tap the screen with it to switch pen ↔ laser); D
+          / L turn on the pen / laser for a finger or mouse. C clean mode (for
+          screen recording), S sync chirp, Shift+R record. Slide order and these
+          settings are saved inside the drawing, so they travel with the
+          .excalidraw file.
         </p>
       )}
 

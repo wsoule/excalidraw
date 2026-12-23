@@ -214,7 +214,9 @@ export const setSlideLive = (
       }
       const { [SLIDE_LIVE_KEY]: _, ...customData } = element.customData ?? {};
       return newElementWith(element, {
-        customData: live ? { ...customData, [SLIDE_LIVE_KEY]: true } : customData,
+        customData: live
+          ? { ...customData, [SLIDE_LIVE_KEY]: true }
+          : customData,
       });
     }),
     captureUpdate: CaptureUpdateAction.IMMEDIATELY,
