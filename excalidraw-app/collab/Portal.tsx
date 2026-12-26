@@ -204,7 +204,12 @@ class Portal {
     }
   };
 
-  broadcastPresentation = (message: PresentationMessage, volatile: boolean) => {
+  broadcastPresentation = (
+    message: PresentationMessage,
+    volatile: boolean,
+    /** everyone if not given */
+    socketId?: string,
+  ) => {
     if (this.socket?.id) {
       const data: SocketUpdateDataSource["PRESENTATION"] = {
         type: WS_SUBTYPES.PRESENTATION,
@@ -214,7 +219,12 @@ class Portal {
           message,
         },
       };
-      return this._broadcastSocketData(data as SocketUpdateData, volatile);
+      return this._broadcastSocketData(
+        data as SocketUpdateData,
+        volatile,
+        // (every socket is in a room of its own, too)
+        socketId,
+      );
     }
   };
 

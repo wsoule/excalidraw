@@ -25,8 +25,8 @@ describe("presentationSync", () => {
     );
 
     expect(send.mock.calls).toEqual([
-      [{ kind: "end", sessionId: "s" }, false],
-      [{ kind: "laser", sessionId: "s", point: [1, 2] }, true],
+      [{ kind: "end", sessionId: "s" }, false, undefined],
+      [{ kind: "laser", sessionId: "s", point: [1, 2] }, true, undefined],
     ]);
   });
 
