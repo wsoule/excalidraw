@@ -2,6 +2,7 @@ import type { Collaborator } from "@excalidraw/excalidraw/types";
 
 import {
   PRESENTATION_HEARTBEAT,
+  PRESENTATION_TIMEOUT,
   broadcastPresentation,
   canBroadcastPresentation,
 } from "./presentationSync";
@@ -50,8 +51,18 @@ type Member = {
   streams: boolean;
   /** wasn't sent the last state, as it may turn out to understand `sync` */
   owed: boolean;
-  /** what they asked for: which points they have (or will), per stroke */
-  answers: Map<number, { end: number; until: number; wait: number }>;
+  /** what they were sent when they asked, per stroke */
+  answers: Map<number, Answer>;
+};
+
+/** points `start` up to `end` were sent, and aren't again before `until` */
+type Answer = {
+  start: number;
+  end: number;
+  until: number;
+  wait: number;
+  /** ...except once, all of them */
+  repeated: boolean;
 };
 
 const DRAFT_INTERVAL = 50;
@@ -69,7 +80,7 @@ const POINTS_PER_MESSAGE = 500;
  */
 const ANSWER_WAIT = 3000;
 /** ...up to this. Asking later than that is like the first time */
-const MAX_ANSWER_WAIT = 60_000;
+const MAX_ANSWER_WAIT = 15_000;
 /** `want`s of people we don't know (yet) */
 const MAX_UNKNOWN = 100;
 const UNKNOWN_TIMEOUT = 10_000;
@@ -160,11 +171,11 @@ export class InkSender {
       }
       const [num, from] = want;
       const stream = isCount(num) ? this.streams[num] : undefined;
-      if (!stream || !isCount(from) || from > stream.sent) {
+      if (!stream || !isCount(from) || from >= stream.sent) {
         continue;
       }
       const start = this.getAnswerStart(member, stream, from);
-      if (start < stream.sent) {
+      if (start !== null) {
         this.wanted.set(num, Math.min(start, this.wanted.get(num) ?? start));
         this.wantedBy.add(socketId);
         this.wantTimer ||= window.setTimeout(this.sendWanted, WANT_DELAY);
@@ -172,20 +183,36 @@ export class InkSender {
     }
   }
 
-  /** @returns the first point to send, leaving out what was sent recently */
+  /** @returns the first point to send, `null` if they were sent all of it */
   private getAnswerStart({ answers }: Member, stream: Stream, from: number) {
     const now = performance.now();
+    const end = stream.sent;
     const answer = answers.get(stream.num);
     if (answer && now < answer.until) {
+      if (from < answer.start && !answer.repeated) {
+        // They can't use the later points without these. (All of it, as
+        // somebody else may be asking in their name for what they don't lack.)
+        answers.set(stream.num, { ...answer, start: 0, end, repeated: true });
+        return 0;
+      }
+      if (answer.end === end) {
+        return null;
+      }
       const start = Math.max(from, answer.end);
-      answer.end = stream.sent;
+      answer.end = end;
       return start;
     }
     const wait =
       answer && now < answer.until + MAX_ANSWER_WAIT
         ? Math.min(answer.wait * 2, MAX_ANSWER_WAIT)
         : ANSWER_WAIT;
-    answers.set(stream.num, { end: stream.sent, until: now + wait, wait });
+    answers.set(stream.num, {
+      start: from,
+      end,
+      until: now + wait,
+      wait,
+      repeated: false,
+    });
     return from;
   }
 
@@ -439,6 +466,12 @@ export class InkReceiver {
   }
 
   receive(message: RemotePresentationMessage): RemotePresentationMessage[] {
+    if (
+      typeof message.socketId !== "string" ||
+      typeof message.username !== "string"
+    ) {
+      return [];
+    }
     switch (message.kind) {
       case "want":
         return [];
@@ -448,8 +481,11 @@ export class InkReceiver {
         return [message];
       }
       case "draft":
-        // (meant for older versions if there's a session)
-        return this.sessions.has(message.sessionId) ? [] : [message];
+        // (meant for older versions if they stream, too)
+        return !this.isStreaming(message.sessionId) &&
+          (message.stroke === null || isStroke(message.stroke))
+          ? [message]
+          : [];
       case "ink": {
         const { sessionId, parts } = message;
         if (!Array.isArray(parts) || !parts.every(isPart)) {
@@ -472,18 +508,19 @@ export class InkReceiver {
           : [];
       case "state": {
         const { sync } = message;
-        if (!sync) {
-          // a presenter with an older version
-          return [message];
+        if (
+          !isState(message.state) ||
+          !Array.isArray(message.state.strokes) ||
+          !message.state.strokes.every(isStroke)
+        ) {
+          return [];
         }
         const { strokes, ...state } = message.state;
-        if (
-          !isState(state) ||
-          !isSync(sync) ||
-          !Array.isArray(strokes) ||
-          strokes.length !== sync.ink.length ||
-          !strokes.every(isStroke)
-        ) {
+        if (sync === undefined) {
+          // a presenter with an older version
+          return this.isStreaming(state.sessionId) ? [] : [message];
+        }
+        if (!isSync(sync) || strokes.length !== sync.ink.length) {
           return [];
         }
         const session = this.getSession(state.sessionId, message.socketId);
@@ -503,6 +540,14 @@ export class InkReceiver {
       default:
         return [message];
     }
+  }
+
+  private isStreaming(sessionId: string) {
+    const session = this.sessions.get(sessionId);
+    return (
+      !!session?.sync &&
+      performance.now() - session.syncedAt < PRESENTATION_TIMEOUT
+    );
   }
 
   private receiveSync(
@@ -692,7 +737,10 @@ const addPart = (session: Session, part: InkPart) => {
   return true;
 };
 
-/** of everything that's sent of a stroke */
+/**
+ * Of everything that's sent of a stroke, to notice lost or mixed-up points. It
+ * doesn't stop a forger, who can send a `sync` with any checksum as well.
+ */
 const getChecksum = ({ element, start, pointTimes }: InkStroke) => {
   const { points, pressures, ...head } = element;
   const json = JSON.stringify([head, start, points, pressures, pointTimes]);
@@ -714,7 +762,11 @@ const isObject = (value: unknown): value is object =>
 const isState = (state: Omit<PresentationState, "strokes">) =>
   isObject(state) &&
   typeof state.sessionId === "string" &&
-  typeof state.slideId === "string";
+  typeof state.slideId === "string" &&
+  [state.slideNumber, state.slideCount, state.token].every(Number.isFinite) &&
+  [state.play, state.finished, state.replay].every(
+    (value) => typeof value === "boolean",
+  );
 
 const isSync = (sync: InkSync) =>
   isObject(sync) &&

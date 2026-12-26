@@ -4,6 +4,7 @@ import { InkReceiver, InkSender } from "../presentation/inkStream";
 import { addInkPoint, startInkStroke } from "../presentation/inkStrokes";
 import {
   PRESENTATION_HEARTBEAT,
+  PRESENTATION_TIMEOUT,
   setPresentationSender,
 } from "../presentation/presentationSync";
 
@@ -73,7 +74,7 @@ class Viewer extends Screen {
 
   receive(json: string, socketId: string) {
     this.bytes += json.length;
-    const message = { ...JSON.parse(json), socketId, username: "" };
+    const message = { username: "", ...JSON.parse(json), socketId };
     this.received.push(message);
     if (this.receiver) {
       this.receiver.receive(message).forEach((shown) => this.apply(shown));
@@ -514,8 +515,8 @@ describe("inkStream", () => {
       room.loss = room.hardLoss = room.duplicates = room.jitter = 0;
       room.presenterOnline = true;
       viewers.forEach((viewer) => (viewer.online = true));
-      // (what kept getting lost is sent less and less often)
-      await wait(70_000);
+      // (what kept getting lost is sent less often)
+      await wait(40_000);
       viewers.forEach(expectSameInk);
       viewers
         // (an older version can be left with a draft that came too late)
@@ -562,20 +563,61 @@ describe("inkStream", () => {
     [viewer, old, old2].forEach(expectSameInk);
   });
 
+  /** what an older version sends */
+  const getOldMessages = (sessionId: string) => {
+    const from = { socketId: "p", username: "Ada" };
+    presenter.down();
+    presenter.move();
+    const stroke = presenter.draft!;
+    const state: PresentationState = {
+      sessionId,
+      slideId: "A",
+      slideNumber: 1,
+      slideCount: 3,
+      play: true,
+      token: 0,
+      finished: false,
+      replay: false,
+      strokes: [stroke],
+    };
+    return [
+      { kind: "state", state, ...from },
+      { kind: "draft", sessionId, stroke, ...from },
+      { kind: "draft", sessionId, stroke: null, ...from },
+      { kind: "laser", sessionId, point: [1, 2], ...from },
+      { kind: "end", sessionId, ...from },
+    ] as RemotePresentationMessage[];
+  };
+
   it("shows an older presenter's messages as they are", () => {
     setUp()();
     const receiver = new InkReceiver(vi.fn());
-    const from = { socketId: "p", username: "Ada" };
-    const state = { sessionId: "s", slideId: "A", strokes: [] } as any;
-    const messages = [
-      { kind: "state", state, ...from },
-      { kind: "draft", sessionId: "s", stroke: null, ...from },
-      { kind: "laser", sessionId: "s", point: [1, 2], ...from },
-      { kind: "end", sessionId: "s", ...from },
-    ] as RemotePresentationMessage[];
+    const messages = getOldMessages("s");
     expect(messages.flatMap((message) => receiver.receive(message))).toEqual(
       messages,
     );
+  });
+
+  it("follows a presenter who comes back with an older version", async () => {
+    const present = setUp();
+    const viewer = room.join("v");
+    present();
+    await presenter.write(200);
+    await wait(100);
+    const receiver = viewer.receiver!;
+    // reloaded: another session
+    const [state, draft] = getOldMessages("reloaded");
+    expect(receiver.receive(state)).toEqual([state]);
+    expect(receiver.receive(draft)).toEqual([draft]);
+
+    // the same session, only once it's quiet
+    const [sameState, sameDraft] = getOldMessages(SESSION);
+    expect(receiver.receive(sameState)).toEqual([]);
+    expect(receiver.receive(sameDraft)).toEqual([]);
+    room.presenterOnline = false;
+    await wait(PRESENTATION_TIMEOUT + 100);
+    expect(receiver.receive(sameState)).toEqual([sameState]);
+    expect(receiver.receive(sameDraft)).toEqual([sameDraft]);
   });
 
   it("ignores a state overtaken by a newer one", async () => {
@@ -665,7 +707,53 @@ describe("inkStream", () => {
         await wait(100);
       }
       // (it was once every 2 seconds)
+      expect(room.sent).toBeLessThan(all * 8);
+      expectSameInk(viewer);
+    });
+
+    it("isn't kept from answering by wants it has no answer for", async () => {
+      const present = setUp();
+      const viewer = room.join("v");
+      present();
+      await presenter.write(200);
+      await wait(100);
+      const count = presenter.strokes[0].pointTimes.length;
+      room.sent = 0;
+      want([[0, count]]);
+      want([[0, count + 1]]);
+      await wait(200);
+      expect(room.sent).toBe(0);
+      want([[0, 0]]);
+      await wait(200);
+      expect(room.sent).toBeGreaterThan(0);
+      expectSameInk(viewer);
+    });
+
+    it("still catches up a viewer in whose name somebody keeps asking", async () => {
+      const present = setUp();
+      room.join("other");
+      present();
+      for (let i = 0; i < 5; i++) {
+        await presenter.write(200);
+      }
+      await wait(100);
+      const all = JSON.stringify(presenter.expectedInk).length;
+      room.sent = 0;
+      const viewer = room.join("v");
+      const last = presenter.strokes.map((stroke, num) => [
+        num,
+        stroke.pointTimes.length - 1,
+      ]);
+      for (let time = 0; time < 5000; time += 50) {
+        want(last);
+        want(last.map(([num, from]) => [num, from - 1 - (time % 40)]));
+        await wait(50);
+      }
+      // while it goes on
+      expectSameInk(viewer);
       expect(room.sent).toBeLessThan(all * 6);
+      await presenter.write(200);
+      await wait(100);
       expectSameInk(viewer);
     });
 
@@ -776,10 +864,20 @@ describe("inkStream", () => {
       const [part] = ink.parts;
       const state = { ...sync.state, strokes: presenter.strokes };
       const bad = [undefined, null, -5, 0.5, 1e300, "1", {}, [], [[]], [null]];
+      const [oldState, oldDraft] = getOldMessages("old") as any[];
       const messages = [
         ...bad.flatMap((value) => [
           { ...sync, sync: value },
           { ...sync, state: value },
+          ...Object.keys(sync.state).map((key) => ({
+            ...sync,
+            // (another number or string is fine)
+            state: {
+              ...sync.state,
+              [key]: typeof value === typeof sync.state[key] ? null : value,
+            },
+          })),
+          { ...sync, username: value === "1" ? null : value ?? null },
           { ...sync, sync: { ...sync.sync, seq: value } },
           { ...sync, sync: { ...sync.sync, drawing: value ?? [1] } },
           { ...sync, sync: { ...sync.sync, done: value } },
@@ -802,6 +900,12 @@ describe("inkStream", () => {
             state: { ...state, strokes: value },
             sync: sync.sync,
           },
+          {
+            ...oldState,
+            state: { ...oldState.state, strokes: [value] },
+          },
+          { ...oldState, state: { ...oldState.state, slideNumber: {} } },
+          { ...oldDraft, stroke: value ?? {} },
         ]),
         // one coordinate, or no number
         { ...ink, parts: [{ ...part, points: [[1]], pointTimes: [1] }] },
