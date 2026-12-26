@@ -4,7 +4,6 @@ import { pointFrom } from "@excalidraw/math";
 import { vi } from "vitest";
 
 import type { LocalPoint } from "@excalidraw/math";
-import type { AppState } from "@excalidraw/excalidraw/types";
 
 import type { SyncableExcalidrawElement } from "../data";
 
@@ -13,8 +12,6 @@ vi.stubEnv("VITE_APP_ROOM_STORAGE_URL", "https://collab.test/api");
 const { decodeRoomScene, encodeRoomScene, saveRoomScene } = await import(
   "../data/roomStorage"
 );
-
-const appState = {} as AppState;
 
 /** a minimal stand-in for /room-server's scene API */
 const createServer = () => {
@@ -100,7 +97,7 @@ describe("room storage", () => {
     const key = (await generateEncryptionKey())!;
 
     // client A creates the room (version 1)
-    await saveRoomScene("room", key, [rect("a")], appState, async () => null);
+    await saveRoomScene("room", key, [rect("a")], async () => null);
 
     // client B (another browser) loads it and saves (version 2)
     vi.resetModules();
@@ -110,7 +107,6 @@ describe("room storage", () => {
       "room",
       key,
       [rect("a"), rect("b")],
-      appState,
       async () => null,
     );
 
@@ -119,7 +115,6 @@ describe("room storage", () => {
       "room",
       key,
       [rect("a"), rect("c")],
-      appState,
       async () => null,
     );
     expect(conflicts()).toBe(1);
@@ -138,7 +133,6 @@ describe("room storage", () => {
       "legacy",
       key,
       [rect("new")],
-      appState,
       async () => [rect("old")],
     );
     expect(saved.map((element) => element.id).sort()).toEqual(["new", "old"]);

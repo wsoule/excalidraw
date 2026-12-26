@@ -30,13 +30,18 @@ import type {
   DataURL,
 } from "@excalidraw/excalidraw/types";
 
-import { FILE_CACHE_MAX_AGE_SEC } from "../app_constants";
+import { FILE_CACHE_MAX_AGE_SEC, WS_SUBTYPES } from "../app_constants";
 
-import { ROOM_STORAGE_URL, loadRoomScene, saveRoomScene } from "./roomStorage";
+import {
+  ROOM_STORAGE_URL,
+  isRoomSceneSaved,
+  loadRoomScene,
+  saveRoomScene,
+} from "./roomStorage";
 
 import { getSyncableElements } from ".";
 
-import type { SyncableExcalidrawElement } from ".";
+import type { SocketUpdateData, SyncableExcalidrawElement } from ".";
 import type Portal from "../collab/Portal";
 import type { Socket } from "socket.io-client";
 
@@ -135,6 +140,12 @@ export const isSavedToFirebase = (
   elements: readonly ExcalidrawElement[],
 ): boolean => {
   if (portal.socket && portal.roomId && portal.roomKey) {
+    if (ROOM_STORAGE_URL) {
+      const isSaved = isRoomSceneSaved(portal.roomId, elements);
+      if (isSaved !== null) {
+        return isSaved;
+      }
+    }
     const sceneVersion = getSceneVersion(elements);
 
     return FirebaseSceneVersionCache.get(portal.socket) === sceneVersion;
@@ -190,6 +201,8 @@ export const saveToFirebase = async (
   portal: Portal,
   elements: readonly SyncableExcalidrawElement[],
   appState: AppState,
+  /** see `saveRoomScene`. Also saves if there's nothing new in `elements` */
+  opts?: { refetch: boolean },
 ) => {
   const { roomId, roomKey, socket } = portal;
   if (
@@ -197,7 +210,7 @@ export const saveToFirebase = async (
     !roomId ||
     !roomKey ||
     !socket ||
-    isSavedToFirebase(portal, elements)
+    (!opts?.refetch && isSavedToFirebase(portal, elements))
   ) {
     return null;
   }
@@ -208,8 +221,21 @@ export const saveToFirebase = async (
       roomId,
       roomKey,
       elements,
-      appState,
       () => loadFromFirestore(roomId, roomKey),
+      {
+        refetch: opts?.refetch,
+        onSaved: (saved) => {
+          if (portal.socket === socket) {
+            portal
+              ._broadcastSocketData({
+                type: WS_SUBTYPES.SAVED,
+                payload: saved,
+              } as SocketUpdateData)
+              // the others will check the store themselves
+              .catch(console.error);
+          }
+        },
+      },
     );
     FirebaseSceneVersionCache.set(socket, storedElements);
     return toBrandedType<RemoteExcalidrawElement[]>([...storedElements]);

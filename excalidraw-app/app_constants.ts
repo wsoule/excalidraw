@@ -7,6 +7,11 @@ export const SYNC_FULL_SCENE_INTERVAL_MS = 20000;
 export const SYNC_BROWSER_TABS_TIMEOUT = 50;
 export const CURSOR_SYNC_TIMEOUT = 33; // ~30fps
 export const DELETED_ELEMENT_TIMEOUT = 24 * 60 * 60 * 1000; // 1 day
+// others' changes are saved by whoever made them. If we don't hear they were
+// saved, we save them, one person at a time (see Collab.queueBackupSave)
+export const BACKUP_SAVE_DELAY_MS = 30000;
+export const BACKUP_SAVE_DELAY_AFTER_LEAVE_MS = 2000;
+export const BACKUP_SAVE_STEP_MS = 3000;
 
 // should be aligned with MAX_ALLOWED_FILE_BYTES
 export const FILE_UPLOAD_MAX_BYTES = 4 * 1024 * 1024; // 4 MiB
@@ -28,6 +33,8 @@ export enum WS_SUBTYPES {
   IDLE_STATUS = "IDLE_STATUS",
   USER_VISIBLE_SCENE_BOUNDS = "USER_VISIBLE_SCENE_BOUNDS",
   PRESENTATION = "PRESENTATION",
+  /** (clients from before this existed ignore it) */
+  SAVED = "SCENE_SAVED",
 }
 
 export const FIREBASE_STORAGE_PREFIXES = {
