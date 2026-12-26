@@ -13,11 +13,6 @@ const ACK_TIMEOUT = 2_000;
 /** how long a peer that did react can take before we ask another, too (ms) */
 const DELIVERY_TIMEOUT = 15_000;
 
-/** encrypted data, passed on as is. Anything else the server would have to walk
- * to encode it, and data nested deep enough would stop the process */
-const isEncrypted = (value) =>
-  typeof value === "string" || Buffer.isBuffer(value);
-
 /** @param {import("socket.io").Server} io */
 export const createSceneRequests = (
   io,
@@ -168,9 +163,6 @@ export const createSceneRequests = (
 
     /** a peer's answer: only taken from the peer we asked */
     respond: (peer, requestId, encryptedData, iv) => {
-      if (!isEncrypted(encryptedData) || !isEncrypted(iv)) {
-        return;
-      }
       const request = requests.get(requestId);
       if (request?.peer !== peer || !isInRoom(peer.id, request.roomID)) {
         return;

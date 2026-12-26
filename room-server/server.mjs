@@ -258,6 +258,9 @@ io.on("connection", (socket) => {
   });
 
   socket.on("scene-response", (requestId, encryptedData, iv) => {
+    if (!isEncrypted(encryptedData) || !isEncrypted(iv)) {
+      return;
+    }
     sceneRequests.respond(socket, requestId, encryptedData, iv);
   });
 
