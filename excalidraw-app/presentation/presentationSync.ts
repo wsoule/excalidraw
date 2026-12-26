@@ -32,9 +32,12 @@ export type SlidePoint = readonly [number, number];
 export type InkSync = {
   /** later ones have higher numbers */
   seq: number;
-  /** finished strokes on the slide: their numbers and how many points */
-  ink: [num: number, count: number][];
-  /** the same for the stroke being drawn */
+  /**
+   * finished strokes on the slide: their numbers, how many points they have,
+   * and a checksum
+   */
+  ink: [num: number, count: number, sum: number][];
+  /** the stroke being drawn, and how many points were sent */
   drawing: [num: number, count: number] | null;
   /** strokes up to this number aren't being drawn anymore */
   done: number;

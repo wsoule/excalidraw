@@ -26,16 +26,32 @@ import type {
  *
  * Everyone else in the room is sent whole strokes, as before there was
  * `sync` (which older versions ignore).
+ *
+ * The server doesn't say who a message is from, so whoever is in the room can
+ * pretend to be the presenter. What they send may show up for a moment, but
+ * must neither break anything nor stay.
  */
 
-type Stream = { num: number; slideId: string; stroke: InkStroke; sent: number };
+type Stream = {
+  num: number;
+  slideId: string;
+  stroke: InkStroke;
+  /** how many points */
+  sent: number;
+  /** once finished */
+  sum: number | null;
+};
 
 type Member = {
   since: number;
+  /** was sent a `sync` */
+  synced: boolean;
   /** understands `sync` */
   streams: boolean;
   /** wasn't sent the last state, as it may turn out to understand `sync` */
   owed: boolean;
+  /** what they asked for: which points they have (or will), per stroke */
+  answers: Map<number, { end: number; until: number; wait: number }>;
 };
 
 const DRAFT_INTERVAL = 50;
@@ -47,6 +63,18 @@ const WANT_DELAY = 100;
 /** ask again if nothing of what we asked for arrived for this long */
 const WANT_RETRY = 4000;
 const POINTS_PER_MESSAGE = 500;
+/**
+ * don't send someone the same points again for this long (less than
+ * `WANT_RETRY`), twice as long each time...
+ */
+const ANSWER_WAIT = 3000;
+/** ...up to this. Asking later than that is like the first time */
+const MAX_ANSWER_WAIT = 60_000;
+/** `want`s of people we don't know (yet) */
+const MAX_UNKNOWN = 100;
+const UNKNOWN_TIMEOUT = 10_000;
+/** a `sync` with a lower number than the last one isn't just late after this */
+const SYNC_ORDER_TIMEOUT = 4000;
 
 /** The presenter's side. */
 export class InkSender {
@@ -63,6 +91,11 @@ export class InkSender {
   private wanted = new Map<number, number>();
   private wantedBy = new Set<string>();
   private wantTimer = 0;
+  /** from people who aren't in the list of members (yet) */
+  private unknown = new Map<
+    string,
+    { message: RemotePresentationMessage; until: number }
+  >();
 
   constructor(
     private readonly sessionId: string,
@@ -101,37 +134,81 @@ export class InkSender {
   }
 
   receive(message: RemotePresentationMessage) {
-    if (message.kind !== "want" || message.sessionId !== this.sessionId) {
+    if (
+      message.kind !== "want" ||
+      message.sessionId !== this.sessionId ||
+      !Array.isArray(message.ink)
+    ) {
       return;
     }
-    const member = this.members.get(message.socketId);
-    this.members.set(message.socketId, {
-      since: member?.since ?? performance.now(),
-      streams: true,
-      owed: false,
-    });
-    if (!message.ink.length) {
+    const { socketId } = message;
+    this.updateMembers();
+    const member = this.members.get(socketId);
+    if (!member) {
+      // they may have joined just now
+      if (this.unknown.size < MAX_UNKNOWN || this.unknown.has(socketId)) {
+        const until = performance.now() + UNKNOWN_TIMEOUT;
+        this.unknown.set(socketId, { message, until });
+      }
       return;
     }
-    this.wantedBy.add(message.socketId);
-    for (const [num, from] of message.ink) {
-      this.wanted.set(num, Math.min(from, this.wanted.get(num) ?? from));
+    member.streams = true;
+    member.owed = false;
+    for (const want of message.ink) {
+      if (!Array.isArray(want)) {
+        continue;
+      }
+      const [num, from] = want;
+      const stream = isCount(num) ? this.streams[num] : undefined;
+      if (!stream || !isCount(from) || from > stream.sent) {
+        continue;
+      }
+      const start = this.getAnswerStart(member, stream, from);
+      if (start < stream.sent) {
+        this.wanted.set(num, Math.min(start, this.wanted.get(num) ?? start));
+        this.wantedBy.add(socketId);
+        this.wantTimer ||= window.setTimeout(this.sendWanted, WANT_DELAY);
+      }
     }
-    this.wantTimer ||= window.setTimeout(this.sendWanted, WANT_DELAY);
+  }
+
+  /** @returns the first point to send, leaving out what was sent recently */
+  private getAnswerStart({ answers }: Member, stream: Stream, from: number) {
+    const now = performance.now();
+    const answer = answers.get(stream.num);
+    if (answer && now < answer.until) {
+      const start = Math.max(from, answer.end);
+      answer.end = stream.sent;
+      return start;
+    }
+    const wait =
+      answer && now < answer.until + MAX_ANSWER_WAIT
+        ? Math.min(answer.wait * 2, MAX_ANSWER_WAIT)
+        : ANSWER_WAIT;
+    answers.set(stream.num, { end: stream.sent, until: now + wait, wait });
+    return from;
   }
 
   private tick = () => {
     if (!this.state || !canBroadcastPresentation()) {
       return;
     }
-    const joined = this.updateMembers();
+    this.updateMembers();
+    for (const [socketId, { message, until }] of this.unknown) {
+      if (this.members.has(socketId)) {
+        this.unknown.delete(socketId);
+        this.receive(message);
+      } else if (performance.now() > until) {
+        this.unknown.delete(socketId);
+      }
+    }
+    const members = [...this.members.values()];
+    const joined = members.some((member) => !member.synced);
     if (
       joined ||
       performance.now() - this.lastSyncAt >
         PRESENTATION_HEARTBEAT - TICK_INTERVAL ||
-      [...this.members.values()].some(
-        (member) => member.owed && this.needsWholeStrokes(member),
-      )
+      members.some((member) => member.owed && this.needsWholeStrokes(member))
     ) {
       this.sendSync(!joined);
     }
@@ -139,7 +216,6 @@ export class InkSender {
 
   private updateMembers() {
     const room = this.getRoom();
-    let joined = false;
     for (const [socketId, { isCurrentUser }] of room) {
       if (isCurrentUser) {
         // (stays in the room for a while after we lost the connection)
@@ -148,11 +224,12 @@ export class InkSender {
         !this.members.has(socketId) &&
         !this.ownSocketIds.has(socketId)
       ) {
-        joined = true;
         this.members.set(socketId, {
           since: performance.now(),
+          synced: false,
           streams: false,
           owed: false,
+          answers: new Map(),
         });
       }
     }
@@ -161,7 +238,6 @@ export class InkSender {
         this.members.delete(socketId);
       }
     }
-    return joined;
   }
 
   private isAnswerDue(member: Member) {
@@ -210,7 +286,11 @@ export class InkSender {
     const members = [...this.members.values()];
     const sync: InkSync = {
       seq: ++this.seq,
-      ink: streams.map(({ num, sent }) => [num, sent]),
+      ink: streams.map((stream) => [
+        stream.num,
+        stream.sent,
+        (stream.sum ??= getChecksum(stream.stroke)),
+      ]),
       drawing: this.drawing && [this.drawing.num, this.drawing.sent],
       done: this.drawing ? this.drawing.num - 1 : this.streams.length - 1,
       ask: members.some((member) => this.isAnswerDue(member)),
@@ -222,6 +302,7 @@ export class InkSender {
       volatile && !members.some((member) => member.owed),
     );
     for (const member of members) {
+      member.synced = true;
       member.owed = !member.streams && !this.needsWholeStrokes(member);
     }
   }
@@ -274,6 +355,7 @@ export class InkSender {
         slideId: this.state?.slideId ?? "",
         stroke,
         sent: 0,
+        sum: null,
       };
       this.streams.push(stream);
       this.streamsById.set(stroke.element.id, stream);
@@ -325,9 +407,13 @@ type Session = {
   socketId: string;
   state: Omit<PresentationState, "strokes"> | null;
   sync: InkSync | null;
-  strokes: Map<number, { slideId: string; stroke: InkStroke }>;
-  /** how many points each stroke has, as far as we know */
-  counts: Map<number, number>;
+  syncedAt: number;
+  strokes: Map<
+    number,
+    { slideId: string; stroke: InkStroke; sum: number | null }
+  >;
+  /** the stroke being drawn, and how many points it has, as far as we know */
+  drawing: InkSync["drawing"];
   /** strokes we asked for, and when to ask again */
   asked: Map<number, number>;
   shouldAnswer: boolean;
@@ -365,33 +451,47 @@ export class InkReceiver {
         // (meant for older versions if there's a session)
         return this.sessions.has(message.sessionId) ? [] : [message];
       case "ink": {
-        const session = this.getSession(message.sessionId, message.socketId);
-        const changed = message.parts.filter((part) => addPart(session, part));
-        this.ask(message.sessionId, session);
-        const isDraft = (num: number) => num > (session.sync?.done ?? -1);
+        const { sessionId, parts } = message;
+        if (!Array.isArray(parts) || !parts.every(isPart)) {
+          return [];
+        }
+        const session = this.getSession(sessionId, message.socketId);
+        const changed = parts.filter((part) => addPart(session, part));
+        this.ask(sessionId, session);
         return changed.length
           ? this.show(
               message,
               session,
-              changed.every((part) => isDraft(part.num)),
+              changed.every(({ num }) => num === session.drawing?.[0]),
             )
           : [];
       }
       case "sync":
-        return this.receiveSync(message, message.state, message.sync);
+        return isState(message.state) && isSync(message.sync)
+          ? this.receiveSync(message, message.state, message.sync)
+          : [];
       case "state": {
         const { sync } = message;
-        const { strokes, ...state } = message.state;
         if (!sync) {
           // a presenter with an older version
           return [message];
         }
+        const { strokes, ...state } = message.state;
+        if (
+          !isState(state) ||
+          !isSync(sync) ||
+          !Array.isArray(strokes) ||
+          strokes.length !== sync.ink.length ||
+          !strokes.every(isStroke)
+        ) {
+          return [];
+        }
         const session = this.getSession(state.sessionId, message.socketId);
         strokes.forEach((stroke, index) => {
           const [num] = sync.ink[index];
-          const { points } = stroke.element;
-          if (points.length > getCount(session, num)) {
-            session.strokes.set(num, { slideId: state.slideId, stroke });
+          if (stroke.pointTimes.length > getCount(session, num)) {
+            const { slideId } = state;
+            session.strokes.set(num, { slideId, stroke, sum: null });
             session.asked.delete(num);
           }
         });
@@ -411,60 +511,71 @@ export class InkReceiver {
     sync: InkSync,
   ) {
     const session = this.getSession(state.sessionId, message.socketId);
-    if (session.sync && sync.seq < session.sync.seq) {
+    const now = performance.now();
+    if (
+      session.sync &&
+      sync.seq < session.sync.seq &&
+      now - session.syncedAt < SYNC_ORDER_TIMEOUT
+    ) {
       // overtaken by a newer one (decrypting takes longer for large messages)
       return [];
     }
     session.state = state;
     session.sync = sync;
+    session.syncedAt = now;
+    session.drawing = sync.drawing;
     session.shouldAnswer ||= sync.ask;
-    for (const [num, count] of [
-      ...sync.ink,
-      ...(sync.drawing ? [sync.drawing] : []),
-    ]) {
-      expectPoints(session, num, count);
+    for (const [num, count, sum] of sync.ink) {
+      const known = session.strokes.get(num);
+      if (known && getCount(session, num) >= count) {
+        known.sum ??= getChecksum(known.stroke);
+        if (known.sum !== sum) {
+          // not from the presenter: ask for all of it, but not all the time
+          session.strokes.delete(num);
+          session.asked.set(num, now + WANT_RETRY);
+        }
+      }
     }
     this.ask(state.sessionId, session);
     return this.show(message, session);
   }
 
   private getSession(sessionId: string, socketId: string) {
-    let session = this.sessions.get(sessionId);
-    if (!session) {
-      session = {
-        socketId,
-        state: null,
-        sync: null,
-        strokes: new Map(),
-        counts: new Map(),
-        asked: new Map(),
-        shouldAnswer: false,
-        answeredAt: -Infinity,
-        timer: 0,
-      };
-      this.sessions.set(sessionId, session);
-      if (this.sessions.size > MAX_SESSIONS) {
-        const [[oldestId, oldest]] = this.sessions;
-        window.clearTimeout(oldest.timer);
-        this.sessions.delete(oldestId);
-      }
-    }
+    const session: Session = this.sessions.get(sessionId) ?? {
+      socketId,
+      state: null,
+      sync: null,
+      syncedAt: 0,
+      strokes: new Map(),
+      drawing: null,
+      asked: new Map(),
+      shouldAnswer: false,
+      answeredAt: -Infinity,
+      timer: 0,
+    };
     session.socketId = socketId;
+    // the last one used is last
+    this.sessions.delete(sessionId);
+    this.sessions.set(sessionId, session);
+    if (this.sessions.size > MAX_SESSIONS) {
+      const [[oldestId, oldest]] = this.sessions;
+      window.clearTimeout(oldest.timer);
+      this.sessions.delete(oldestId);
+    }
     return session;
   }
 
   /** what the messages would have been with whole strokes */
   private show(
     { socketId, username }: RemotePresentationMessage,
-    { state, sync, strokes }: Session,
+    { state, sync, strokes, drawing }: Session,
     draftOnly = false,
   ): RemotePresentationMessage[] {
     if (!state || !sync) {
       return [];
     }
-    // (after what's done, there's at most the one being drawn)
-    const drawing = strokes.get(Math.max(sync.done + 1, ...strokes.keys()));
-    const draft = drawing?.slideId === state.slideId ? drawing.stroke : null;
+    const drawn = drawing && strokes.get(drawing[0]);
+    const draft = drawn?.slideId === state.slideId ? drawn.stroke : null;
     const { sessionId } = state;
     return [
       ...(draftOnly
@@ -511,27 +622,18 @@ export class InkReceiver {
 const getCount = (session: Session, num: number) =>
   session.strokes.get(num)?.stroke.pointTimes.length ?? 0;
 
-const expectPoints = (session: Session, num: number, count: number) =>
-  session.counts.set(num, Math.max(count, session.counts.get(num) ?? 0));
-
 /** strokes on the slide (or being drawn) that we should ask for, and from
  * which point */
 const getMissing = (session: Session) => {
   const now = performance.now();
   const missing: [num: number, from: number][] = [];
-  const check = (num: number) => {
-    const count = getCount(session, num);
-    if (
-      count < (session.counts.get(num) ?? 0) &&
-      (session.asked.get(num) ?? -Infinity) <= now
-    ) {
-      missing.push([num, count]);
-    }
-  };
-  session.sync?.ink.forEach(([num]) => check(num));
-  for (const num of session.counts.keys()) {
-    if (num > (session.sync?.done ?? -1)) {
-      check(num);
+  for (const [num, count] of [
+    ...(session.sync?.ink ?? []),
+    ...(session.drawing ? [session.drawing] : []),
+  ]) {
+    const known = getCount(session, num);
+    if (known < count && (session.asked.get(num) ?? -Infinity) <= now) {
+      missing.push([num, known]);
     }
   }
   return missing;
@@ -540,7 +642,14 @@ const getMissing = (session: Session) => {
 /** @returns whether there was something new in it */
 const addPart = (session: Session, part: InkPart) => {
   const { num, from, points, pressures, pointTimes, head } = part;
-  expectPoints(session, num, from + points.length);
+  const end = from + points.length;
+  const [drawingNum, drawingCount] = session.drawing ?? [-1, 0];
+  if (num > (session.sync?.done ?? -1) && num >= drawingNum) {
+    session.drawing = [
+      num,
+      num === drawingNum ? Math.max(end, drawingCount) : end,
+    ];
+  }
   const count = getCount(session, num);
   const known = session.strokes.get(num);
   const skip = count - from;
@@ -566,14 +675,108 @@ const addPart = (session: Session, part: InkPart) => {
       },
       pointTimes: [...stroke.pointTimes, ...pointTimes.slice(skip)],
     },
+    sum: null,
   });
   if (session.asked.has(num)) {
     // what we asked for is arriving, however slowly
     const retryAt = performance.now() + WANT_RETRY;
     session.asked.forEach((_, asked) => session.asked.set(asked, retryAt));
-    if (getCount(session, num) >= session.counts.get(num)!) {
+    const expected =
+      session.drawing?.[0] === num
+        ? session.drawing[1]
+        : session.sync?.ink.find(([listed]) => listed === num)?.[1] ?? 0;
+    if (getCount(session, num) >= expected) {
       session.asked.delete(num);
     }
   }
   return true;
 };
+
+/** of everything that's sent of a stroke */
+const getChecksum = ({ element, start, pointTimes }: InkStroke) => {
+  const { points, pressures, ...head } = element;
+  const json = JSON.stringify([head, start, points, pressures, pointTimes]);
+  let sum = 0;
+  for (let i = 0; i < json.length; i++) {
+    sum = (Math.imul(sum, 31) + json.charCodeAt(i)) | 0;
+  }
+  return sum;
+};
+
+// what others send could be anything
+
+const isCount = (value: unknown): value is number =>
+  Number.isSafeInteger(value) && (value as number) >= 0;
+
+const isObject = (value: unknown): value is object =>
+  typeof value === "object" && value !== null;
+
+const isState = (state: Omit<PresentationState, "strokes">) =>
+  isObject(state) &&
+  typeof state.sessionId === "string" &&
+  typeof state.slideId === "string";
+
+const isSync = (sync: InkSync) =>
+  isObject(sync) &&
+  isCount(sync.seq) &&
+  (sync.done === -1 || isCount(sync.done)) &&
+  Array.isArray(sync.ink) &&
+  sync.ink.every(
+    (entry) =>
+      Array.isArray(entry) &&
+      entry.length === 3 &&
+      isCount(entry[0]) &&
+      isCount(entry[1]) &&
+      Number.isSafeInteger(entry[2]),
+  ) &&
+  (sync.drawing === null ||
+    (Array.isArray(sync.drawing) &&
+      sync.drawing.length === 2 &&
+      sync.drawing.every(isCount)));
+
+const arePoints = (
+  points: InkPart["points"],
+  pressures: InkPart["pressures"],
+  pointTimes: InkPart["pointTimes"],
+) =>
+  Array.isArray(points) &&
+  Array.isArray(pressures) &&
+  Array.isArray(pointTimes) &&
+  points.length > 0 &&
+  points.length === pointTimes.length &&
+  // (none if they're simulated)
+  (!pressures.length || pressures.length === points.length) &&
+  points.every(
+    (point) =>
+      Array.isArray(point) &&
+      point.length === 2 &&
+      point.every(Number.isFinite),
+  ) &&
+  pressures.every(Number.isFinite) &&
+  pointTimes.every(Number.isFinite);
+
+const isHead = (
+  element: NonNullable<InkPart["head"]>["element"],
+  start: number,
+) =>
+  isObject(element) &&
+  element.type === "freedraw" &&
+  typeof element.id === "string" &&
+  typeof element.strokeColor === "string" &&
+  [element.x, element.y, element.strokeWidth, start].every(Number.isFinite);
+
+const isPart = (part: InkPart) =>
+  isObject(part) &&
+  isCount(part.num) &&
+  isCount(part.from) &&
+  arePoints(part.points, part.pressures, part.pointTimes) &&
+  (part.head === undefined ||
+    (part.from === 0 &&
+      isObject(part.head) &&
+      typeof part.head.slideId === "string" &&
+      isHead(part.head.element, part.head.start)));
+
+const isStroke = (stroke: InkStroke) =>
+  isObject(stroke) &&
+  isHead(stroke.element, stroke.start) &&
+  arePoints(stroke.element.points, stroke.element.pressures, stroke.pointTimes);

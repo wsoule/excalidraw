@@ -97,6 +97,8 @@ class Room {
   /** ms, random per message, so they overtake each other */
   jitter = 0;
   latency = 10;
+  /** joined, but the presenter doesn't know yet */
+  unlisted = new Set<string>();
 
   constructor(readonly random: () => number) {
     setPresentationSender((message, volatile, to) =>
@@ -112,9 +114,9 @@ class Room {
 
   get members() {
     return new Map(
-      [PRESENTER, ...this.viewers.filter((v) => v.online).map((v) => v.id)].map(
-        (id) => [id, { isCurrentUser: id === PRESENTER }],
-      ),
+      [PRESENTER, ...this.viewers.filter((v) => v.online).map((v) => v.id)]
+        .filter((id) => !this.unlisted.has(id))
+        .map((id) => [id, { isCurrentUser: id === PRESENTER }]),
     );
   }
 
@@ -512,7 +514,8 @@ describe("inkStream", () => {
       room.loss = room.hardLoss = room.duplicates = room.jitter = 0;
       room.presenterOnline = true;
       viewers.forEach((viewer) => (viewer.online = true));
-      await wait(10_000);
+      // (what kept getting lost is sent less and less often)
+      await wait(70_000);
       viewers.forEach(expectSameInk);
       viewers
         // (an older version can be left with a draft that came too late)
@@ -608,5 +611,219 @@ describe("inkStream", () => {
     await wait(PRESENTATION_HEARTBEAT + 100);
     expect(viewer.ink).toEqual(own);
     expect(room.sent).toBeLessThan(2_000);
+  });
+
+  describe("with malformed or forged messages", () => {
+    const want = (ink: unknown, socketId = "v") =>
+      presenter.sender.receive({
+        kind: "want",
+        sessionId: SESSION,
+        ink,
+        socketId,
+        username: "",
+      } as RemotePresentationMessage);
+
+    it.each([
+      ["a huge negative start", [[0, -1e15]]],
+      ["a negative start", [[0, -1]]],
+      ["-Infinity (null in JSON)", [[0, null]]],
+      ["a fraction", [[0, 0.5]]],
+      ["a start after the end", [[0, 1e6]]],
+      ["an unsafe start", [[0, 1e300]]],
+      ["a string", [[0, "0"]]],
+      ["an unknown stroke", [[99, 0]]],
+      ["a negative stroke", [[-1, 0]]],
+      ["a stroke that isn't a number", [["__proto__", 0]]],
+      ["no pairs", [null, 5, {}, []]],
+      ["no list", { length: 1 }],
+      ["nothing", null],
+    ])("doesn't answer a want with %s", async (_, ink) => {
+      const present = setUp();
+      room.join("v");
+      present();
+      await presenter.write(200);
+      await wait(100);
+      room.sent = 0;
+      want(ink);
+      await wait(300);
+      expect(room.sent).toBe(0);
+    });
+
+    it("doesn't resend everything to who keeps asking", async () => {
+      const present = setUp();
+      const viewer = room.join("v");
+      present();
+      for (let i = 0; i < 20; i++) {
+        await presenter.write(200);
+      }
+      await wait(100);
+      const all = JSON.stringify(presenter.expectedInk).length;
+      room.sent = 0;
+      const everything = presenter.strokes.map((_, num) => [num, 0]);
+      for (let time = 0; time < 60_000; time += 100) {
+        want(everything);
+        await wait(100);
+      }
+      // (it was once every 2 seconds)
+      expect(room.sent).toBeLessThan(all * 6);
+      expectSameInk(viewer);
+    });
+
+    it("sends nothing to who isn't in the room", async () => {
+      const present = setUp();
+      room.join("v");
+      present();
+      await presenter.write(200);
+      await wait(100);
+      const send = vi.fn();
+      setPresentationSender(send);
+      for (let i = 0; i < 1000; i++) {
+        want([[0, 0]], `stranger ${i}`);
+      }
+      await wait(20_000);
+      expect(send.mock.calls.length).toBeGreaterThan(0);
+      for (const [message, , to] of send.mock.calls) {
+        expect(message.kind).toBe("sync");
+        expect(to).toBe(undefined);
+      }
+    });
+
+    it("answers who asks before being known to be in the room", async () => {
+      const present = setUp();
+      present();
+      await presenter.write(200);
+      await wait(100);
+      room.unlisted.add("v");
+      const viewer = room.join("v");
+      // the heartbeat
+      await wait(2200);
+      expect(viewer.state?.slideId).toBe("A");
+      expect(viewer.ink).toEqual([]);
+      room.unlisted.clear();
+      await wait(1000);
+      expectSameInk(viewer);
+      expect(viewer.received.some(({ kind }) => kind === "state")).toBe(false);
+    });
+
+    const forge = (viewer: Viewer, message: object) =>
+      viewer.receive(JSON.stringify(message), "forger");
+
+    const getSync = (viewer: Viewer) =>
+      JSON.parse(
+        JSON.stringify(
+          viewer.received.findLast(({ kind }) => kind === "sync")!,
+        ),
+      );
+
+    it("follows the presenter again after a forged high number", async () => {
+      const present = setUp();
+      const viewer = room.join("v");
+      present();
+      await presenter.write(200);
+      await wait(100);
+      const sync = getSync(viewer);
+      sync.sync.seq = Number.MAX_SAFE_INTEGER;
+      sync.sync.ink = [[1e9, 1e9, 0]];
+      sync.state.slideId = "C";
+      forge(viewer, sync);
+      expect(viewer.state?.slideId).toBe("C");
+      await presenter.write(200);
+      await wait(7000);
+      expectSameInk(viewer);
+
+      // and doesn't ask for what never was
+      room.sent = 0;
+      const send = vi.spyOn(room, "send");
+      await wait(10_000);
+      expect(send.mock.calls.filter(([from]) => from === "v")).toEqual([]);
+    });
+
+    it("replaces forged ink", async () => {
+      const present = setUp();
+      const viewer = room.join("v");
+      present();
+      await presenter.write(200);
+      await wait(100);
+      const { parts } = viewer.received.find(({ kind }) => kind === "ink")! as {
+        parts: any[];
+      } & RemotePresentationMessage;
+      // the next stroke, before the presenter draws it, and more of the first
+      for (const part of [
+        { ...parts[0], num: 1 },
+        { ...parts[0], num: 0, from: presenter.strokes[0].pointTimes.length },
+        { ...parts[0], num: 1e9 },
+      ]) {
+        forge(viewer, { kind: "ink", sessionId: SESSION, parts: [part] });
+      }
+      await presenter.write(200);
+      await wait(100);
+      expect(viewer.ink).not.toEqual(presenter.expectedInk);
+      await wait(8000);
+      expectSameInk(viewer);
+      expect(viewer.visibleDraft).toBe(null);
+    });
+
+    it("ignores malformed messages", async () => {
+      const present = setUp();
+      const viewer = room.join("v");
+      present();
+      await presenter.write(200);
+      await wait(100);
+      const sync = getSync(viewer);
+      const ink = JSON.parse(
+        JSON.stringify(viewer.received.find(({ kind }) => kind === "ink")!),
+      );
+      const [part] = ink.parts;
+      const state = { ...sync.state, strokes: presenter.strokes };
+      const bad = [undefined, null, -5, 0.5, 1e300, "1", {}, [], [[]], [null]];
+      const messages = [
+        ...bad.flatMap((value) => [
+          { ...sync, sync: value },
+          { ...sync, state: value },
+          { ...sync, sync: { ...sync.sync, seq: value } },
+          { ...sync, sync: { ...sync.sync, drawing: value ?? [1] } },
+          { ...sync, sync: { ...sync.sync, done: value } },
+          { ...sync, sync: { ...sync.sync, ink: value ?? [[0, 1]] } },
+          { ...ink, parts: value },
+          { ...ink, parts: [value] },
+          { ...ink, parts: [{ ...part, num: value }] },
+          { ...ink, parts: [{ ...part, from: value }] },
+          { ...ink, parts: [{ ...part, points: value }] },
+          { ...ink, parts: [{ ...part, pointTimes: value }] },
+          { ...ink, parts: [{ ...part, pressures: value ?? [1] }] },
+          { ...ink, parts: [{ ...part, head: value ?? {} }] },
+          {
+            ...ink,
+            parts: [{ ...part, head: { ...part.head, element: value } }],
+          },
+          { kind: "state", state, sync: value ?? {} },
+          {
+            kind: "state",
+            state: { ...state, strokes: value },
+            sync: sync.sync,
+          },
+        ]),
+        // one coordinate, or no number
+        { ...ink, parts: [{ ...part, points: [[1]], pointTimes: [1] }] },
+        { ...ink, parts: [{ ...part, points: [[1, null]], pointTimes: [1] }] },
+      ];
+      // an empty list is fine
+      const isValid = ({ sync, state }: any) =>
+        (sync?.ink?.length === 0 || state?.strokes?.length === 0) &&
+        sync?.ink?.length === (state?.strokes ?? []).length;
+      const shown = { state: viewer.state, draft: viewer.draft };
+      for (const message of messages) {
+        if (!isValid(message)) {
+          forge(viewer, message);
+          expect(viewer.state, JSON.stringify(message).slice(0, 300)).toBe(
+            shown.state,
+          );
+          expect(viewer.draft).toBe(shown.draft);
+        }
+      }
+      await presenter.write(200);
+      await wait(100);
+      expectSameInk(viewer);
+    });
   });
 });
