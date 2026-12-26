@@ -41,6 +41,7 @@ import { saveFilesToFirebase } from "./firebase";
 import type { WS_SUBTYPES } from "../app_constants";
 import type { SceneDigest } from "../collab/sceneSync";
 import type { PresentationMessage } from "../presentation/presentationSync";
+import type { RoomSceneSaved } from "./roomStorage";
 
 export type SyncableExcalidrawElement = OrderedExcalidrawElement &
   MakeBrand<"SyncableExcalidrawElement">;
@@ -143,6 +144,10 @@ export type SocketUpdateDataSource = {
       username: string;
       message: PresentationMessage;
     };
+  };
+  SCENE_SAVED: {
+    type: WS_SUBTYPES.SAVED;
+    payload: RoomSceneSaved;
   };
 };
 

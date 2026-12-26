@@ -7,6 +7,7 @@ import { atom, useAtom, useSetAtom } from "../app-jotai";
 
 import { renderSlideForReplay } from "./slideReplay";
 import {
+  getNextSlideToRender,
   getSlideRenderInput,
   getSlides,
   isSlideLive,
@@ -36,8 +37,8 @@ import {
   saveRecording,
 } from "./presentationRecording";
 import { SYNC_FLASH_DURATION, playSyncChirp } from "./syncChirp";
+import { InkReceiver, InkSender } from "./inkStream";
 import {
-  PRESENTATION_HEARTBEAT,
   PRESENTATION_TIMEOUT,
   broadcastPresentation,
   onPresentationMessage,
@@ -50,7 +51,11 @@ import type { LayerInput } from "./InkLayers";
 import type { InkStroke } from "./inkStrokes";
 import type { PresentationRecording } from "./presentationRecording";
 import type { RemotePresentation } from "./PresentationFollower";
-import type { PresentationState, SlidePoint } from "./presentationSync";
+import type {
+  PresentationState,
+  RemotePresentationMessage,
+  SlidePoint,
+} from "./presentationSync";
 import type { ReplayController } from "./ReplaySlide";
 import type { Slide, SlideRenderInput } from "./slides";
 
@@ -61,7 +66,6 @@ const CONTROLS_HIDE_DELAY = 2500;
 const ANIMATE_STORAGE_KEY = "excalidraw-presentation-animate";
 
 const EMPTY_INK: readonly InkStroke[] = [];
-const DRAFT_BROADCAST_INTERVAL = 50;
 const CLEAN_HINT_DURATION = 2500;
 const CLEAN_EXIT_CORNER = 96;
 const DOUBLE_TAP_TIME = 400;
@@ -77,6 +81,8 @@ const PENCIL_DOUBLE_TAP_DISTANCE = 15;
 
 const LASER_BROADCAST_INTERVAL = 25;
 const FULLSCREEN_HINT_DURATION = 4000;
+/** head start for showing a slide over making pictures of the others */
+const SHOW_PICTURE_TIME = 100;
 
 /** replaying how slides were drawn is opt-in (✎ / A) */
 const loadAnimatePreference = () => {
@@ -471,19 +477,24 @@ const Presenter = ({
     }
   }, [animate, index, slides, getReplaySvg]);
 
-  // render slides: the starting one first, then the rest in the background
+  // render slides: always the one that's needed first, wherever the presenter
+  // has gone in the meantime, then the rest in the background
+  const indexRef = useRef(index);
+  indexRef.current = index;
   useEffect(() => {
     let cancelled = false;
     const created: string[] = [];
     // (a repeated slide is rendered once)
-    const order = new Map(
-      [...slides.slice(startIndex), ...slides.slice(0, startIndex)].map(
-        (slide) => [slide.id, slide],
-      ),
-    );
+    const pending = new Set(slides.map((slide) => slide.id));
 
     (async () => {
-      for (const slide of order.values()) {
+      let slide: Slide | undefined;
+      while (
+        !cancelled &&
+        (slide = getNextSlideToRender(slides, pending, indexRef.current))
+      ) {
+        const { id } = slide;
+        pending.delete(id);
         try {
           const url = await renderSlideToSvgUrl(slide, input);
           if (cancelled) {
@@ -492,13 +503,17 @@ const Presenter = ({
           }
           created.push(url);
           setUrls((prevUrls) =>
-            prevUrls.map((prevUrl, i) =>
-              slides[i].id === slide.id ? url : prevUrl,
-            ),
+            prevUrls.map((prevUrl, i) => (slides[i].id === id ? url : prevUrl)),
           );
         } catch (error) {
           console.error(error);
         }
+        // let the page handle input and paint in between, and get the slide
+        // that's waited for on screen before going on
+        const isWaitedFor = slides[indexRef.current].id === id;
+        await new Promise((resolve) =>
+          setTimeout(resolve, isWaitedFor ? SHOW_PICTURE_TIME : 0),
+        );
       }
     })();
 
@@ -506,7 +521,7 @@ const Presenter = ({
       cancelled = true;
       created.forEach((url) => URL.revokeObjectURL(url));
     };
-  }, [slides, input, startIndex]);
+  }, [slides, input]);
 
   // things moved on a live slide: update its picture (overview, or when it's
   // no longer live)
@@ -949,48 +964,34 @@ const Presenter = ({
   );
   const presentationStateRef = useRef(presentationState);
   presentationStateRef.current = presentationState;
+  const inkSender = useMemo(
+    () =>
+      new InkSender(
+        sessionId,
+        () => excalidrawAPI?.getAppState().collaborators ?? new Map(),
+      ),
+    [sessionId, excalidrawAPI],
+  );
   useEffect(() => {
-    broadcastPresentation({ kind: "state", state: presentationState });
+    inkSender.setState(presentationState);
+  }, [inkSender, presentationState]);
+  useEffect(() => {
     recorderRef.current?.state(presentationState);
   }, [presentationState]);
   useEffect(() => {
-    // for people joining late, and messages that got dropped
-    const heartbeat = window.setInterval(
-      () =>
-        broadcastPresentation(
-          { kind: "state", state: presentationStateRef.current },
-          true,
-        ),
-      PRESENTATION_HEARTBEAT,
+    const stop = inkSender.start();
+    const unsubscribe = onPresentationMessage((message) =>
+      inkSender.receive(message),
     );
     return () => {
-      window.clearInterval(heartbeat);
-      broadcastPresentation({ kind: "end", sessionId });
+      unsubscribe();
+      stop();
     };
-  }, [sessionId]);
-
-  const draftTimerRef = useRef(0);
-  const draftRef = useRef<InkStroke | null>(null);
+  }, [inkSender]);
   const onDraft = useCallback(
-    (stroke: InkStroke | null) => {
-      draftRef.current = stroke;
-      if (!stroke) {
-        // the finished stroke comes with the next state
-        window.clearTimeout(draftTimerRef.current);
-        draftTimerRef.current = 0;
-        return;
-      }
-      draftTimerRef.current ||= window.setTimeout(() => {
-        draftTimerRef.current = 0;
-        broadcastPresentation(
-          { kind: "draft", sessionId, stroke: draftRef.current },
-          true,
-        );
-      }, DRAFT_BROADCAST_INTERVAL);
-    },
-    [sessionId],
+    (stroke: InkStroke | null) => inkSender.setDraft(stroke),
+    [inkSender],
   );
-  useEffect(() => () => window.clearTimeout(draftTimerRef.current), []);
 
   const lastLaserBroadcastRef = useRef(0);
   const onLaserPoint = useCallback(
@@ -1348,7 +1349,8 @@ const useRemotePresentation = () => {
   } | null>(null);
 
   useEffect(() => {
-    const unsubscribe = onPresentationMessage((message) => {
+    const receiver = new InkReceiver();
+    const show = (message: RemotePresentationMessage) => {
       setRemote((prev) => {
         const sessionId = prev?.presentation.state.sessionId;
         switch (message.kind) {
@@ -1381,7 +1383,10 @@ const useRemotePresentation = () => {
             return prev;
         }
       });
-    });
+    };
+    const unsubscribe = onPresentationMessage((message) =>
+      receiver.receive(message).forEach(show),
+    );
 
     // the presenter left (or lost connection) without saying so
     const timeout = window.setInterval(
@@ -1396,6 +1401,7 @@ const useRemotePresentation = () => {
 
     return () => {
       unsubscribe();
+      receiver.stop();
       window.clearInterval(timeout);
     };
   }, []);
