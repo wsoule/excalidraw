@@ -78,7 +78,11 @@ const writeNow = () => {
   if (!latest) {
     return;
   }
-  const { elements, appState, files } = latest;
+  const { appState, files } = latest;
+  // Erased elements stay in the editor (undo needs them) but not in the file:
+  // undo doesn't outlive the editor, and there are no live rooms in the
+  // native app, where they'd tell others what's gone.
+  const elements = getNonDeletedElements(latest.elements);
   latest = null;
   const json = serializeAsJSON(elements, appState, files, "local", 0);
   if (json === lastSavedJSON) {
@@ -89,7 +93,7 @@ const writeNow = () => {
     type: "save",
     json,
     name: appState.name || getNativeDeck()?.name || "Untitled",
-    slides: getSlides(getNonDeletedElements(elements)).length,
+    slides: getSlides(elements).length,
   });
   saveThumbnail();
 };
