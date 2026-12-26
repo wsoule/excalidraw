@@ -60,6 +60,8 @@ const withoutKept = ({ kept, ...stroke }: InkStroke) => stroke;
 class Viewer extends Screen {
   bytes = 0;
   online = true;
+  /** ms until messages arrive, on top of the room's latency */
+  delay = 0;
   readonly received: RemotePresentationMessage[] = [];
   readonly receiver: InkReceiver | null;
 
@@ -136,7 +138,7 @@ class Room {
     } else if (!this.viewers.find(({ id }) => id === from)?.online) {
       return;
     }
-    const deliver = (id: string, receive: () => void) => {
+    const deliver = (id: string, receive: () => void, delay = 0) => {
       if (id === from || (to && to !== id)) {
         return;
       }
@@ -145,7 +147,8 @@ class Room {
       }
       const copies = this.random() < this.duplicates ? 2 : 1;
       for (let i = 0; i < copies; i++) {
-        setTimeout(receive, this.latency + this.random() * this.jitter);
+        const jitter = this.random() * this.jitter;
+        setTimeout(receive, this.latency + jitter + delay);
       }
     };
     deliver(PRESENTER, () => {
@@ -159,11 +162,12 @@ class Room {
     });
     for (const viewer of this.viewers) {
       const { id } = viewer;
-      deliver(id, () => {
+      const receive = () => {
         if (viewer.online && viewer.id === id) {
           viewer.receive(json, from);
         }
-      });
+      };
+      deliver(id, receive, viewer.delay);
     }
   }
 }
@@ -418,6 +422,27 @@ describe("inkStream", () => {
     expectSameInk(viewer);
   });
 
+  it("waits for the answer of who joins on a slow connection", async () => {
+    const present = setUp();
+    present();
+    for (let i = 0; i < 20; i++) {
+      await presenter.write(200);
+    }
+    room.sent = 0;
+    const viewer = room.join("v");
+    // the scene comes first
+    viewer.delay = 3000;
+    await wait(3700);
+    viewer.delay = 0;
+    await presenter.write(1000);
+    await wait(3000);
+    expectSameInk(viewer);
+    expect(viewer.received.some(({ kind }) => kind === "state")).toBe(false);
+    expect(room.sent).toBeLessThan(
+      JSON.stringify(presenter.expectedInk).length * 1.5,
+    );
+  });
+
   it("answers many who join at once with one copy", async () => {
     const present = setUp();
     present();
@@ -556,7 +581,7 @@ describe("inkStream", () => {
 
     // one more, joining later
     const old2 = room.join("old2", true);
-    await wait(2500);
+    await wait(6000);
     expectSameInk(old2);
     await presenter.write(200);
     await wait(50);

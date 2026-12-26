@@ -44,7 +44,8 @@ type Stream = {
 };
 
 type Member = {
-  since: number;
+  /** until when they can answer whether they understand `sync` */
+  answerDue: number;
   /** was sent a `sync` */
   synced: boolean;
   /** understands `sync` */
@@ -69,6 +70,8 @@ const DRAFT_INTERVAL = 50;
 const TICK_INTERVAL = 500;
 /** how long someone has to answer before they're sent whole strokes */
 const ANSWER_TIME = 1500;
+/** who joins on a slow connection may get the whole scene before our question */
+const JOINING_ANSWER_TIME = 5000;
 /** collects what several viewers ask for (or one is about to receive) */
 const WANT_DELAY = 100;
 /** ask again if nothing of what we asked for arrived for this long */
@@ -252,7 +255,8 @@ export class InkSender {
         !this.ownSocketIds.has(socketId)
       ) {
         this.members.set(socketId, {
-          since: performance.now(),
+          answerDue:
+            performance.now() + (this.seq ? JOINING_ANSWER_TIME : ANSWER_TIME),
           synced: false,
           streams: false,
           owed: false,
@@ -268,7 +272,7 @@ export class InkSender {
   }
 
   private isAnswerDue(member: Member) {
-    return !member.streams && performance.now() - member.since < ANSWER_TIME;
+    return !member.streams && performance.now() < member.answerDue;
   }
 
   private needsWholeStrokes(member: Member) {
