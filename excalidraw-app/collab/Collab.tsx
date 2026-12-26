@@ -69,6 +69,7 @@ import {
   SYNC_FULL_SCENE_INTERVAL_MS,
   SCENE_CATCH_UP_TIMEOUT,
   SCENE_CHECK_DELAY,
+  MAX_SCENE_CHECKS,
   WS_EVENTS,
 } from "../app_constants";
 import {
@@ -163,6 +164,8 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   private remainingSceneChecks = 0;
   /** ids of elements that peers turned out to lack */
   private missingElsewhere = new Set<ExcalidrawElement["id"]>();
+  /** we compare our scene with the others', and settle what differs */
+  private isSettling = false;
   /** messages being decrypted */
   private receivedMessages = new Set<Promise<unknown>>();
   private lastBroadcastedOrReceivedSceneVersion: number = -1;
@@ -858,14 +861,16 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   // catching up after joining: a peer sends us its scene, and we send the room
   // what that scene lacked. Then we send a digest of the result: peers that
   // have something else answer with their version of it, we send the merged
-  // elements, and check again until everyone has the same.
+  // elements, and check again until everyone has the same. If several people
+  // came back, one of them does it: otherwise each could keep making versions
+  // that the others don't have.
   // ---------------------------------------------------------------------------
 
   /** also called when the connection is back after losing it */
   onJoiningRoom = () => {
     this.awaitingScene = true;
     this.catchingUp = true;
-    this.remainingSceneChecks = 5;
+    this.remainingSceneChecks = MAX_SCENE_CHECKS;
     window.clearTimeout(this.sceneCheckTimer);
     this.sceneCheckTimer = window.setTimeout(
       this.sendSceneCheck,
@@ -876,6 +881,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   private onCaughtUp = () => {
     this.awaitingScene = false;
     this.catchingUp = false;
+    this.isSettling = false;
     this.missingElsewhere.clear();
     window.clearTimeout(this.sceneCheckTimer);
     this.sceneCheckTimer = undefined;
@@ -908,17 +914,27 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   };
 
   private queueSceneCheck = () => {
+    this.isSettling = true;
     window.clearTimeout(this.sceneCheckTimer);
     this.sceneCheckTimer = window.setTimeout(
       this.sendSceneCheck,
-      // not at the same time as others that joined when we did
-      SCENE_CHECK_DELAY * (1 + 2 * Math.random()),
+      // - not at the same time as others that joined when we did
+      // - longer each time: answers may take longer than we waited
+      SCENE_CHECK_DELAY *
+        (1 + 2 * Math.random()) *
+        2 ** (MAX_SCENE_CHECKS - this.remainingSceneChecks),
     );
   };
 
   private sendSceneCheck = async () => {
-    this.sceneCheckTimer = undefined;
     this.catchingUp = false;
+    this.isSettling = true;
+    window.clearTimeout(this.sceneCheckTimer);
+    // if nobody has anything to add
+    this.sceneCheckTimer = window.setTimeout(
+      this.onCaughtUp,
+      SCENE_CATCH_UP_TIMEOUT,
+    );
     const elements = this.getSyncableSceneElements();
     const missingElements = elements.filter((element) =>
       this.missingElsewhere.has(element.id),
@@ -952,12 +968,15 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     }
     const elements = this.getSyncableSceneElements();
     const groups = getDifferingGroups(getSceneDigest(elements), digest);
-    if (this.sceneCheckTimer) {
-      // one at a time: the peer that was first settles it for us, too
-      if (groups.size || this.missingElsewhere.size) {
-        this.queueSceneCheck();
-      } else {
-        this.onCaughtUp();
+    if (this.sceneCheckTimer && socketId < this.portal.socket!.id!) {
+      // that peer settles it, for us too
+      this.onCaughtUp();
+      if (groups.size) {
+        // unless it leaves before it's done
+        this.sceneCheckTimer = window.setTimeout(
+          this.sendSceneCheck,
+          SCENE_CATCH_UP_TIMEOUT * (1 + Math.random()),
+        );
       }
     }
     if (groups.size) {
@@ -971,6 +990,9 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   private applySceneDiff = (
     diff: SocketUpdateDataSource["SCENE_DIFF"]["payload"],
   ) => {
+    if (!this.isSettling) {
+      return;
+    }
     const previousElements = this.getSyncableSceneElements();
     this.handleRemoteSceneUpdate(
       this.reconcileAndSettleConflicts(

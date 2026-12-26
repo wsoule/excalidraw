@@ -1,11 +1,7 @@
-import {
-  encryptData,
-  generateEncryptionKey,
-} from "@excalidraw/excalidraw/data/encryption";
+import { encryptData } from "@excalidraw/excalidraw/data/encryption";
 import { newElementWith, syncInvalidIndices } from "@excalidraw/element";
 import { API } from "@excalidraw/excalidraw/tests/helpers/api";
 import { getDefaultAppState } from "@excalidraw/excalidraw/appState";
-import { waitFor } from "@excalidraw/excalidraw/tests/test-utils";
 import { vi } from "vitest";
 
 import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
@@ -31,15 +27,32 @@ vi.mock("../data/firebase", () => ({
   saveFilesToFirebase: async () => ({ savedFiles: [], erroredFiles: [] }),
 }));
 
+// Time is simulated, so that a run doesn't depend on how busy the computer is:
+// real encryption would finish at a time of its own
+vi.mock("@excalidraw/excalidraw/data/encryption", async (importActual) => ({
+  ...(await importActual<
+    typeof import("@excalidraw/excalidraw/data/encryption")
+  >()),
+  encryptData: async (_key: string, data: Uint8Array) => ({
+    encryptedBuffer: data.slice().buffer,
+    iv: new Uint8Array(12),
+  }),
+  decryptData: async (_iv: Uint8Array, data: ArrayBuffer) => data,
+}));
+
+// the regular full resend repairs what joining got wrong: not in these tests
 vi.mock("../app_constants", async (importActual) => ({
   ...(await importActual<typeof import("../app_constants")>()),
-  SCENE_CATCH_UP_TIMEOUT: 600,
-  SCENE_CHECK_DELAY: 30,
+  SYNC_FULL_SCENE_INTERVAL_MS: 24 * 60 * 60 * 1000,
 }));
 
 const ROOM = "room";
-const ACK_TIMEOUT = 60;
-const DELIVERY_TIMEOUT = 120;
+const roomKey = "key";
+
+const sleep = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+
+const createRandom = (seed: number) => () =>
+  (seed = (seed * 48271) % 2147483647) / 2147483647;
 
 // -----------------------------------------------------------------------------
 // room-server/server.mjs without the network
@@ -48,14 +61,14 @@ const DELIVERY_TIMEOUT = 120;
 type Handler = (...args: any[]) => any;
 type Message = { to: string; event: string; bytes: number };
 
-const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
-
 class Hub {
   members = new Map<string, Set<string>>();
   connections = new Map<string, Connection>();
   /** messages passed on by the server */
   sent: Message[] = [];
   requests: any;
+  /** how long a message takes, one way */
+  latency = () => 50;
   private lastId = 0;
 
   constructor(private opts: { isOldServer?: boolean } = {}) {
@@ -65,15 +78,12 @@ class Hub {
   restart() {
     this.requests = this.opts.isOldServer
       ? null
-      : createSceneRequests(
-          {
-            sockets: {
-              sockets: this.connections,
-              adapter: { rooms: this.members },
-            },
-          } as any,
-          { ackTimeout: ACK_TIMEOUT, deliveryTimeout: DELIVERY_TIMEOUT },
-        );
+      : createSceneRequests({
+          sockets: {
+            sockets: this.connections,
+            adapter: { rooms: this.members },
+          },
+        } as any);
   }
 
   createId = () => `socket${++this.lastId}`;
@@ -156,6 +166,9 @@ class ClientSocket {
   /** what's sent is lost, and we don't know */
   isBroken = false;
   sendDelay = 0;
+  /** messages arrive in the order they were sent */
+  private inbox = 0;
+  private outbox = 0;
   private handlers = new Map<string, Set<Handler>>();
   private buffer: [string, any[]][] = [];
 
@@ -180,14 +193,16 @@ class ClientSocket {
     connection && this.hub.disconnect(connection);
   }
 
-  deliver = async (id: string, event: string, args: any[]) => {
-    await tick();
-    if (this.id === id && !this.isAsleep) {
-      this.handlers.get(event)?.forEach((handler) => handler(...args));
-    }
+  deliver = (id: string, event: string, args: any[]) => {
+    this.inbox = Math.max(this.inbox, Date.now() + this.hub.latency());
+    setTimeout(() => {
+      if (this.id === id && !this.isAsleep) {
+        this.handlers.get(event)?.forEach((handler) => handler(...args));
+      }
+    }, this.inbox - Date.now());
   };
 
-  private async send(event: string, args: any[]) {
+  private send(event: string, args: any[]) {
     const { connection } = this;
     if (this.isBroken) {
       return;
@@ -195,13 +210,12 @@ class ClientSocket {
     if (event === "scene-response" || event === "server-broadcast") {
       this.uploads.push(args[1].byteLength);
     }
-    await tick();
-    if (event === "scene-response" && this.sendDelay) {
-      await new Promise((resolve) => setTimeout(resolve, this.sendDelay));
-    }
-    if (connection && this.hub.connections.has(connection.id)) {
-      this.hub.receive(connection, event, args);
-    }
+    this.outbox = Math.max(this.outbox, Date.now() + this.hub.latency());
+    setTimeout(() => {
+      if (connection && this.hub.connections.has(connection.id)) {
+        this.hub.receive(connection, event, args);
+      }
+    }, this.outbox - Date.now() + (event === "scene-response" ? this.sendDelay : 0));
   }
 
   on = (event: string, handler: Handler) => {
@@ -231,7 +245,6 @@ class ClientSocket {
 // -----------------------------------------------------------------------------
 
 let hub: Hub;
-let roomKey: string;
 let people: Person[] = [];
 
 class Person {
@@ -273,7 +286,7 @@ class Person {
       }
     });
     while (!this.socket?.id) {
-      await tick();
+      await sleep(1);
     }
     return this;
   }
@@ -315,14 +328,8 @@ class Person {
 
 const DECK = Array.from({ length: 60 }, (_, index) => `el${index}`);
 
-/** until nothing happens anymore */
-const settled = async (ms = 150) => {
-  let count;
-  do {
-    count = hub.sent.length;
-    await new Promise((resolve) => setTimeout(resolve, ms));
-  } while (count !== hub.sent.length);
-};
+/** long enough for anything that's still going on to finish */
+const settled = () => sleep(5 * 60 * 1000);
 
 const expectSameDeck = () => {
   const [first, ...others] = people.filter((person) => person.socket.id);
@@ -346,12 +353,13 @@ const resetCounts = () => {
 const createRoom = async (count: number, opts?: { isOldServer?: boolean }) => {
   hub = new Hub(opts);
   const first = await new Person().join();
-  await waitFor(() => expect(first.collab.portal.isOpen()).toBe(true));
+  await settled();
+  expect(first.collab.portal.isOpen()).toBe(true);
   first.add(...DECK);
-  await settled(20);
+  await settled();
   while (people.length < count) {
     await new Person().join();
-    await settled(20);
+    await settled();
   }
   await settled();
   expectSameDeck();
@@ -367,8 +375,9 @@ const scenesUploaded = () =>
   sceneCount(people.flatMap((person) => person.socket.uploads));
 
 describe("joining a room", () => {
-  beforeEach(async () => {
-    roomKey = (await generateEncryptionKey()) as string;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockImplementation(createRandom(7));
   });
 
   afterEach(async () => {
@@ -377,8 +386,10 @@ describe("joining a room", () => {
       person.collab.queueSaveToFirebase.cancel();
       person.collab.portal.close();
     });
-    await tick();
+    await settled();
     people = [];
+    vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   it("one peer sends the scene, to the newcomer only", async () => {
@@ -414,14 +425,14 @@ describe("joining a room", () => {
     b.socket.isBroken = true;
     b.move("el1", 111);
     b.add("lost");
-    await tick();
+    await sleep(200);
     b.socket.disconnect();
     b.move("el2", 222);
     a.move("el3", 333);
     await settled();
     // the full resend that follows edits, while offline
     b.collab.queueBroadcastAllElements.flush();
-    await tick();
+    await sleep(200);
     resetCounts();
     b.socket.connect();
     await settled();
@@ -436,9 +447,10 @@ describe("joining a room", () => {
 
   it("asks somebody else if the chosen peer leaves", async () => {
     const [a] = await createRoom(3);
-    a.socket.sendDelay = 50;
+    a.socket.sendDelay = 1000;
     const newcomer = await new Person().join();
-    await waitFor(() => expect(sceneCount(a.socket.uploads)).toBe(1));
+    await sleep(500);
+    expect(sceneCount(a.socket.uploads)).toBe(1);
     a.socket.disconnect();
     await settled();
 
@@ -470,9 +482,9 @@ describe("joining a room", () => {
 
   it("asks somebody else if the chosen peer is slow", async () => {
     const [a] = await createRoom(3);
-    a.socket.sendDelay = DELIVERY_TIMEOUT * 3;
+    a.socket.sendDelay = 45_000;
     const newcomer = await new Person().join();
-    await settled(DELIVERY_TIMEOUT * 4);
+    await settled();
 
     expectSameDeck();
     // the late one isn't passed on
@@ -487,9 +499,9 @@ describe("joining a room", () => {
 
   it("still takes a late scene if everyone is slow", async () => {
     await createRoom(3);
-    people.forEach((person) => (person.socket.sendDelay = 300));
+    people.forEach((person) => (person.socket.sendDelay = 25_000));
     const newcomer = await new Person().join();
-    await settled(400);
+    await settled();
 
     expect(newcomer.elements.length).toBe(DECK.length);
     expectSameDeck();
@@ -515,7 +527,7 @@ describe("joining a room", () => {
 
   it("two people joining at once", async () => {
     await createRoom(3);
-    people.forEach((person) => (person.socket.sendDelay = 100));
+    people.forEach((person) => (person.socket.sendDelay = 1000));
     await new Person().join();
     await new Person().join();
     // neither has it yet
@@ -529,8 +541,7 @@ describe("joining a room", () => {
     expect(scenesSent()).toBe(2);
   });
 
-  it("everyone comes back after a restart, with different edits", async () => {
-    await createRoom(8);
+  const restartWithDifferentEdits = async () => {
     people.forEach((person) => (person.socket.isBroken = true));
     // two halves that didn't hear of each other, and one conflict
     people.forEach((person, index) => {
@@ -539,21 +550,49 @@ describe("joining a room", () => {
       person.move("el9", 900 + half);
       person.add(`own${index}`);
     });
-    await tick();
+    await sleep(200);
     people.forEach((person) => person.socket.disconnect());
     hub.restart();
     resetCounts();
     people.forEach((person) => person.socket.connect());
     await settled();
+    const scenes = { sent: scenesSent(), uploaded: scenesUploaded() };
 
     expectSameDeck();
     expect(people[5].x("el0")).toBe(100);
     expect(people[0].x("el1")).toBe(101);
-    expect(people[0].elements.length).toBe(DECK.length + 8);
+    expect(people[0].elements.length).toBe(DECK.length + people.length);
+
+    // and nobody has a version that hides what others do next
+    for (const [index, person] of people.entries()) {
+      person.move("el0", 1000 + index);
+      await settled();
+      expect(people.map(({ x }) => x("el0"))).toEqual(
+        people.map(() => 1000 + index),
+      );
+    }
+    return scenes;
+  };
+
+  it("everyone comes back after a restart, with different edits", async () => {
+    await createRoom(8);
+    const scenes = await restartWithDifferentEdits();
     // one for each of the 7 who weren't first
-    expect(scenesSent()).toBe(7);
-    expect(scenesUploaded()).toBeLessThanOrEqual(2);
+    expect(scenes.sent).toBe(7);
+    expect(scenes.uploaded).toBeLessThanOrEqual(2);
   });
+
+  // people that settle their differences at the same time, with answers that
+  // take longer than the time between checks
+  it.each(Array.from({ length: 12 }, (_, index) => index + 1))(
+    "everyone comes back after a restart, on bad connections (%i)",
+    async (seed) => {
+      await createRoom(8);
+      const random = createRandom(seed * 1000);
+      hub.latency = () => 20 + 4000 * random() ** 3;
+      await restartWithDifferentEdits();
+    },
+  );
 
   it("coming back to an empty room keeps the deck", async () => {
     const [a, b] = await createRoom(2);
@@ -604,7 +643,7 @@ describe("joining a room", () => {
         person.socket.connect();
       }
       if (random(3) === 0) {
-        await tick();
+        await sleep(200);
       }
     }
     // whoever has lost something reconnects sooner or later
@@ -614,7 +653,7 @@ describe("joining a room", () => {
         person.socket.connect();
       }
     }
-    await settled(700);
+    await settled();
     expectSameDeck();
   });
 
@@ -638,7 +677,6 @@ describe("joining a room", () => {
         data.byteLength > 10_000 && scenes.push(data.byteLength);
       });
       socket.on("scene-request", () => other.push("scene-request"));
-      await waitFor(() => expect(socket.id).toBeDefined());
       await settled();
       return { socket, scenes, other };
     };
@@ -678,7 +716,7 @@ describe("joining a room", () => {
 
       b.socket.isBroken = true;
       b.move("el1", 111);
-      await tick();
+      await sleep(200);
       b.socket.disconnect();
       a.move("el2", 222);
       await settled();

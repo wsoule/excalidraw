@@ -7,6 +7,7 @@ export const SYNC_FULL_SCENE_INTERVAL_MS = 20000;
 /** after joining, when to stop waiting for a peer to send the scene */
 export const SCENE_CATCH_UP_TIMEOUT = 20000;
 export const SCENE_CHECK_DELAY = 1000;
+export const MAX_SCENE_CHECKS = 5;
 export const SYNC_BROWSER_TABS_TIMEOUT = 50;
 export const CURSOR_SYNC_TIMEOUT = 33; // ~30fps
 export const DELETED_ELEMENT_TIMEOUT = 24 * 60 * 60 * 1000; // 1 day
