@@ -16,6 +16,7 @@ import {
   getNonDeletedElements,
   serializeAsJSON,
 } from "@excalidraw/excalidraw";
+import { cleanAppStateForExport } from "@excalidraw/excalidraw/appState";
 
 import type {
   AppState,
@@ -71,8 +72,39 @@ let latest: {
   appState: AppState;
   files: BinaryFiles;
 } | null = null;
-let lastSavedJSON: string | null = null;
+let lastSaved: unknown[] | null = null;
 let api: ExcalidrawImperativeAPI | null = null;
+
+/**
+ * Everything a save is made from, cheap to compare: the editor reports every
+ * pan, zoom and selection, and making a big deck's JSON (photos included) just
+ * to find that it's the same is slow.
+ *
+ * Both the element and its version, because elements are changed in place
+ * (which always raises the version) as well as replaced.
+ */
+const getSaveInputs = (
+  name: string,
+  elements: readonly ExcalidrawElement[],
+  appState: AppState,
+  files: BinaryFiles,
+) => {
+  const inputs: unknown[] = [
+    name,
+    // a handful of settings, whatever the file keeps
+    JSON.stringify(cleanAppStateForExport(appState)),
+  ];
+  for (const element of elements) {
+    inputs.push(element, element.version, element.versionNonce);
+    if ("fileId" in element && element.fileId) {
+      inputs.push(files[element.fileId]);
+    }
+  }
+  return inputs;
+};
+
+const isSameSave = (a: unknown[], b: unknown[]) =>
+  a.length === b.length && a.every((value, index) => value === b[index]);
 
 const writeNow = () => {
   if (!latest) {
@@ -84,17 +116,18 @@ const writeNow = () => {
   // native app, where they'd tell others what's gone.
   const elements = getNonDeletedElements(latest.elements);
   latest = null;
-  const json = serializeAsJSON(elements, appState, files, "local", 0);
-  if (json === lastSavedJSON) {
+  const name = appState.name || getNativeDeck()?.name || "Untitled";
+  const inputs = getSaveInputs(name, elements, appState, files);
+  if (lastSaved && isSameSave(inputs, lastSaved)) {
     return;
   }
-  lastSavedJSON = json;
   post({
     type: "save",
-    json,
-    name: appState.name || getNativeDeck()?.name || "Untitled",
+    json: serializeAsJSON(elements, appState, files, "local", 0),
+    name,
     slides: getSlides(elements).length,
   });
+  lastSaved = inputs;
   saveThumbnail();
 };
 

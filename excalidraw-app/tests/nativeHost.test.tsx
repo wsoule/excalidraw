@@ -1,4 +1,5 @@
 import { KEYS } from "@excalidraw/common";
+import { newElementWith } from "@excalidraw/excalidraw";
 import {
   createRedoAction,
   createUndoAction,
@@ -393,6 +394,257 @@ describe("saving to the iPad app", () => {
       undo();
       nativeHost.flush();
       expect(order(lastFile().elements)).toEqual(["s2", "s0", "s1"]);
+    });
+  });
+
+  describe("when nothing that's saved has changed", () => {
+    it("panning, zooming, selecting and switching tools serialise nothing", async () => {
+      await openSavedDeck(deckElements());
+
+      for (let step = 1; step <= 20; step++) {
+        API.updateScene({ appState: { scrollX: step * 10, scrollY: step } });
+        nativeHost.flush();
+      }
+      API.updateScene({ appState: { zoom: { value: 2 as any } } });
+      nativeHost.flush();
+      select("A");
+      nativeHost.flush();
+      UI.clickTool("freedraw");
+      UI.clickTool("selection");
+      nativeHost.flush();
+      const mouse = new Pointer("mouse");
+      mouse.clickAt(250, 100);
+      nativeHost.flush();
+
+      expect(serialised).toBe(0);
+      expect(posts).toEqual([]);
+    });
+
+    it("a change after that is still saved", async () => {
+      await openSavedDeck(deckElements());
+      API.updateScene({ appState: { scrollX: 99 } });
+      nativeHost.flush();
+      API.updateElement(h.elements.find(byId("A"))!, { x: 51 });
+      nativeHost.flush();
+      expect(saves().length).toBe(1);
+      expect(lastFile().elements.find(byId("A")).x).toBe(51);
+    });
+  });
+
+  describe("every change to what's saved is saved", () => {
+    const image = () =>
+      API.createElement({
+        type: "image",
+        id: "photo",
+        fileId: "file1" as FileId,
+        status: "saved",
+        width: 100,
+        height: 100,
+      });
+
+    const frame = (id: string) => lastFile().elements.find(byId(id));
+
+    // [what, change it, check the file]
+    const changes: [string, () => void, () => void][] = [
+      [
+        "an element changed in place",
+        () => {
+          const element = h.elements.find(byId("A"))!;
+          h.app.scene.mutateElement(element, { width: 123 });
+          expect(h.elements.find(byId("A"))).toBe(element);
+        },
+        () => expect(frame("A").width).toBe(123),
+      ],
+      [
+        "an element replaced by one with the same version",
+        () =>
+          API.updateScene({
+            elements: h.elements.map((element) =>
+              element.id === "A" ? { ...element, link: "changed" } : element,
+            ),
+          }),
+        () => expect(frame("A").link).toBe("changed"),
+      ],
+      [
+        "the order of elements",
+        () => {
+          const [slide1, slide2, a, b, ...rest] = h.elements;
+          API.updateScene({ elements: [slide1, slide2, b, a, ...rest] });
+        },
+        () => expect(savedIds().slice(2, 4)).toEqual(["B", "A"]),
+      ],
+      [
+        "a new element",
+        () =>
+          API.updateScene({
+            elements: [
+              ...h.elements,
+              API.createElement({ type: "ellipse", id: "new" }),
+            ],
+          }),
+        () => expect(savedIds()).toContain("new"),
+      ],
+      [
+        "the background colour",
+        () => API.updateScene({ appState: { viewBackgroundColor: "#ffc9c9" } }),
+        () => expect(lastFile().appState.viewBackgroundColor).toBe("#ffc9c9"),
+      ],
+      [
+        "the grid",
+        () => API.updateScene({ appState: { gridModeEnabled: true } }),
+        () => expect(lastFile().appState.gridModeEnabled).toBe(true),
+      ],
+      [
+        "the grid size",
+        () => API.updateScene({ appState: { gridSize: 40 as any } }),
+        () => expect(lastFile().appState.gridSize).toBe(40),
+      ],
+      [
+        "the grid step",
+        () => API.updateScene({ appState: { gridStep: 7 as any } }),
+        () => expect(lastFile().appState.gridStep).toBe(7),
+      ],
+      [
+        "groups locked together",
+        () =>
+          API.updateScene({ appState: { lockedMultiSelections: { g: true } } }),
+        () =>
+          expect(lastFile().appState.lockedMultiSelections).toEqual({
+            g: true,
+          }),
+      ],
+      [
+        "the name",
+        () => API.updateScene({ appState: { name: "Renamed" } }),
+        () => expect(saves().at(-1).name).toBe("Renamed"),
+      ],
+      [
+        "the slide order",
+        () => moveSlide(api(), 1, 0),
+        () =>
+          expect(getSlides(lastFile().elements).map(({ id }) => id)).toEqual([
+            "slide2",
+            "slide1",
+          ]),
+      ],
+      [
+        "a slide going live",
+        () => setSlideLive(api(), "slide1", true),
+        () => expect(frame("slide1").customData.presentationLive).toBe(true),
+      ],
+      [
+        "a slide's replay turned off",
+        () => setSlideReplayEnabled(api(), "slide1", false),
+        () =>
+          expect(Object.values(frame("slide1").customData)).toContain(false),
+      ],
+      [
+        "the text of a sticky note",
+        () => {
+          const text = h.elements.find(byId("text"))!;
+          h.app.scene.mutateElement(text as any, {
+            text: "new",
+            originalText: "new",
+          });
+        },
+        () => expect(frame("text").text).toBe("new"),
+      ],
+      [
+        // the element can be there before its file
+        "a photo that arrives after its element",
+        () => {
+          act(() => api().addFiles([photo("file1")]));
+          API.updateScene({ appState: { scrollX: 5 } });
+        },
+        () => expect(lastFile().files.file1).toEqual(photo("file1")),
+      ],
+      [
+        "a photo swapped for another",
+        () => {
+          act(() => api().addFiles([photo("file2")]));
+          API.updateScene({
+            elements: h.elements.map((element) =>
+              element.id === "photo"
+                ? newElementWith(element as any, { fileId: "file2" })
+                : element,
+            ),
+          });
+        },
+        () => expect(lastFile().files).toEqual({ file2: photo("file2") }),
+      ],
+    ];
+
+    it.each(changes)("%s", async (_, change, check) => {
+      await openSavedDeck([
+        ...deckElements(),
+        API.createElement({ type: "text", id: "text", text: "old" }),
+        image(),
+      ]);
+      act(change);
+      // (in place changes don't render by themselves)
+      API.updateScene({ appState: { scrollX: 1 } });
+      nativeHost.flush();
+      expect(saves().length).toBe(1);
+      check();
+
+      // and only once
+      API.updateScene({ appState: { scrollX: 2 } });
+      nativeHost.flush();
+      expect(saves().length).toBe(1);
+    });
+
+    it("the last change is saved when the app goes to the background", async () => {
+      await openSavedDeck(deckElements());
+      const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+      try {
+        API.updateScene({ appState: { scrollX: 3 } });
+        fireEvent(document, new Event("visibilitychange"));
+        expect(saves().length).toBe(0);
+
+        API.updateElement(h.elements.find(byId("A"))!, { x: 60 });
+        API.updateScene({ appState: { scrollX: 4 } });
+        fireEvent(document, new Event("visibilitychange"));
+        expect(saves().length).toBe(1);
+        expect(frame("A").x).toBe(60);
+
+        API.updateScene({ appState: { viewBackgroundColor: "#000000" } });
+        fireEvent(window, new Event("pagehide"));
+        expect(saves().length).toBe(2);
+        expect(lastFile().appState.viewBackgroundColor).toBe("#000000");
+      } finally {
+        hidden.mockRestore();
+      }
+    });
+
+    it("a stroke saved halfway is saved again when it's finished", async () => {
+      await openSavedDeck(deckElements());
+      const pen = new Pointer("pen");
+      UI.clickTool("freedraw");
+      pen.down(10, 200);
+      pen.move(20, 10);
+      nativeHost.flush();
+      pen.move(20, 10);
+      pen.up();
+      nativeHost.flush();
+      const stroke = h.elements.at(-1)! as any;
+      expect(stroke.type).toBe("freedraw");
+      expect(lastFile().elements.at(-1)).toEqual(JSON.parse(stringify(stroke)));
+    });
+
+    it("a save the app didn't get is tried again", async () => {
+      await openSavedDeck(deckElements());
+      const { slides } = window.webkit!.messageHandlers!;
+      const postMessage = vi
+        .spyOn(slides, "postMessage")
+        .mockImplementationOnce(() => {
+          throw new Error("page is being closed");
+        });
+      API.updateElement(h.elements.find(byId("A"))!, { x: 70 });
+      expect(() => nativeHost.flush()).toThrow();
+      postMessage.mockRestore();
+      API.updateScene({ appState: { scrollX: 6 } });
+      nativeHost.flush();
+      expect(frame("A").x).toBe(70);
     });
   });
 });
