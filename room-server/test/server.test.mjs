@@ -244,17 +244,87 @@ test("asks one peer for the scene, for the newcomer only", async () => {
 test("can't listen in on what is sent to one client", async () => {
   const a = await joinRoom("private", NEW_CLIENT);
   const spy = await joinRoom(null);
-  spy.socket.emit("join-room", a.socket.id, NEW_CLIENT);
+  const { id } = a.socket;
+  for (const roomId of [
+    id,
+    [id],
+    [[id]],
+    ["private"],
+    { 0: id, length: 1 },
+    { toString: id },
+    `follow@${id}`,
+    `${id}\n`,
+    "",
+    7,
+    true,
+    null,
+    undefined,
+  ]) {
+    spy.socket.emit("join-room", roomId, NEW_CLIENT);
+  }
   await flush(spy.socket);
   const other = await joinRoom("private", NEW_CLIENT);
-  other.socket.emit("server-broadcast", a.socket.id, "secret", "iv");
+  other.socket.emit("server-broadcast", id, "secret", "iv");
+  other.socket.emit("server-broadcast", `follow@${id}`, "bounds", "iv");
+  other.socket.emit("server-broadcast", "private", "to the room", "iv");
   await flush(other.socket);
   await Promise.all([flush(a.socket), flush(spy.socket)]);
 
-  assert.equal(a.events("client-broadcast").length, 1);
-  assert.equal(spy.events("client-broadcast").length, 0);
+  assert.deepEqual(
+    a.events("client-broadcast").map(([, data]) => data),
+    ["secret", "to the room"],
+  );
+  assert.deepEqual(spy.events("client-broadcast"), []);
+  assert.deepEqual(spy.events("room-user-change"), []);
+  assert.deepEqual(spy.events("first-in-room"), []);
   assert.equal(a.events("scene-request").length, 1);
   [a, spy, other].forEach(({ socket }) => socket.close());
+});
+
+test("joins every room id a share link can have", async () => {
+  for (const roomId of [
+    "0123456789abcdef0123",
+    "a",
+    "My_room-1",
+    "x".repeat(100),
+  ]) {
+    const { socket, events } = await joinRoom(roomId, NEW_CLIENT);
+    assert.deepEqual(events("room-user-change"), [
+      ["room-user-change", [socket.id]],
+    ]);
+    socket.close();
+  }
+});
+
+test("survives odd messages", async () => {
+  const a = await joinRoom("odd", null);
+  const b = await joinRoom("odd", "options");
+  const odd = [null, undefined, 1, "x", [], [null], {}, { peer: null }];
+  for (const value of odd) {
+    a.socket.emit("scene-response", value, value, value);
+    b.socket.emit("join-room", value, value);
+    b.socket.emit("join-room", "odd", value);
+  }
+  a.socket.emit("scene-response");
+  a.socket.emit("scene-response", () => {});
+  b.socket.emit("join-room");
+  b.socket.emit("join-room", () => {});
+  await Promise.all([flush(a.socket), flush(b.socket)]);
+
+  // a peer we did ask answers with nonsense: only the newcomer gets it
+  const peer = await joinRoom("odd2", NEW_CLIENT);
+  peer.socket.on("scene-request", (requestId, accept) => {
+    accept({ accepted: true });
+    peer.socket.emit("scene-response", [requestId], "wrong id", "iv");
+    peer.socket.emit("scene-response", { id: requestId }, "wrong id", "iv");
+  });
+  const newcomer = await joinRoom("odd2", NEW_CLIENT);
+  await Promise.all([flush(peer.socket), flush(newcomer.socket)]);
+  assert.deepEqual(newcomer.events("client-broadcast"), []);
+
+  assert.equal((await fetch(BASE)).status, 200);
+  assert.equal(server.exitCode, null);
+  [a, b, peer, newcomer].forEach(({ socket }) => socket.close());
 });
 
 test("tells everyone if nobody answers scene requests (older clients)", async () => {

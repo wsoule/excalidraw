@@ -30,6 +30,8 @@ const MAX_SCENE_BYTES =
 
 const SCENES_DIR = path.join(DATA_DIR, "scenes");
 const ROOM_ID = /^[a-zA-Z0-9_-]{1,64}$/;
+/** what a share link can hold (RE_COLLAB_LINK in the app): any length */
+const JOINABLE_ROOM_ID = /^[a-zA-Z0-9_-]+$/;
 
 const log = (...args) => console.log(new Date().toISOString(), ...args);
 
@@ -211,9 +213,14 @@ io.on("connection", (socket) => {
   io.to(`${socket.id}`).emit("init-room");
 
   socket.on("join-room", async (roomID, options) => {
-    // every socket is in a room named after its id, to send to it directly:
-    // not for others to listen in on
-    if (io.sockets.sockets.has(roomID)) {
+    if (
+      // (`socket.join` would take an array of rooms, too)
+      typeof roomID !== "string" ||
+      !JOINABLE_ROOM_ID.test(roomID) ||
+      // every socket is in a room named after its id, to send to it directly:
+      // not for others to listen in on
+      io.sockets.sockets.has(roomID)
+    ) {
       return;
     }
     const isNewcomer = !socket.rooms.has(roomID);
