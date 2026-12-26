@@ -13,7 +13,7 @@ Excalidraw is a **monorepo** with a clear separation between the core library an
 
 1. **Package Development**: Work in `packages/*` for editor features
 2. **App Development**: Work in `excalidraw-app/` for app-specific features
-3. **Testing**: Always run `yarn test:update` before committing
+3. **Testing**: While iterating, run only the affected tests (`yarn test:app --watch=false <path>`). Run `yarn test:update` once before pushing. Do not run shards in parallel on one machine
 4. **Type Safety**: Use `yarn test:typecheck` to verify TypeScript
 
 ## Development Commands
