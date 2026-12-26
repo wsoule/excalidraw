@@ -191,6 +191,18 @@ const server = http.createServer(async (req, res) => {
 // socket.io (same protocol as excalidraw-room)
 // -----------------------------------------------------------------------------
 
+// Clients can send anything, and an error in a handler stops the process, for
+// every room. So handlers ignore messages of the wrong shape.
+
+/** (socket.io also takes arrays of rooms, where an empty one means everyone) */
+const isRoomID = (value) => typeof value === "string";
+/** encrypted data: passed on as is, so nothing that is walked to encode it */
+const isEncrypted = (value) =>
+  typeof value === "string" || Buffer.isBuffer(value);
+
+const isBroadcast = (roomID, encryptedData, iv) =>
+  isRoomID(roomID) && isEncrypted(encryptedData) && isEncrypted(iv);
+
 const io = new SocketIO(server, {
   transports: ["websocket", "polling"],
   cors: {
@@ -207,6 +219,9 @@ io.on("connection", (socket) => {
   io.to(`${socket.id}`).emit("init-room");
 
   socket.on("join-room", async (roomID) => {
+    if (!isRoomID(roomID)) {
+      return;
+    }
     await socket.join(roomID);
     const sockets = await io.in(roomID).fetchSockets();
     if (sockets.length <= 1) {
@@ -221,17 +236,27 @@ io.on("connection", (socket) => {
   });
 
   socket.on("server-broadcast", (roomID, encryptedData, iv) => {
+    if (!isBroadcast(roomID, encryptedData, iv)) {
+      return;
+    }
     socket.broadcast.to(roomID).emit("client-broadcast", encryptedData, iv);
   });
 
   socket.on("server-volatile-broadcast", (roomID, encryptedData, iv) => {
+    if (!isBroadcast(roomID, encryptedData, iv)) {
+      return;
+    }
     socket.volatile.broadcast
       .to(roomID)
       .emit("client-broadcast", encryptedData, iv);
   });
 
   socket.on("user-follow", async (payload) => {
-    const roomID = `follow@${payload.userToFollow.socketId}`;
+    const socketId = payload?.userToFollow?.socketId;
+    if (!isRoomID(socketId)) {
+      return;
+    }
+    const roomID = `follow@${socketId}`;
     if (payload.action === "FOLLOW") {
       await socket.join(roomID);
     } else if (payload.action === "UNFOLLOW") {
@@ -240,7 +265,7 @@ io.on("connection", (socket) => {
       return;
     }
     const sockets = await io.in(roomID).fetchSockets();
-    io.to(payload.userToFollow.socketId).emit(
+    io.to(socketId).emit(
       "user-follow-room-change",
       sockets.map((roomSocket) => roomSocket.id),
     );
