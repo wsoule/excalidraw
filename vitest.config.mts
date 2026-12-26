@@ -74,6 +74,10 @@ export default defineConfig({
   },
   //@ts-ignore
   test: {
+    // Locally, vitest would start one jsdom process per CPU core (15 on a
+    // 16-thread Mac), which exhausts 16 GB of RAM. minWorkers must be set too:
+    // it defaults to the same per-core count and may not exceed maxWorkers.
+    ...(process.env.CI ? {} : { maxWorkers: 4, minWorkers: 1 }),
     // Since hooks are running in stack in v2, which means all hooks run serially whereas
     // we need to run them in parallel
     sequence: {
