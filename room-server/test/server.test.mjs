@@ -327,6 +327,41 @@ test("survives odd messages", async () => {
   [a, b, peer, newcomer].forEach(({ socket }) => socket.close());
 });
 
+test("passes on only encrypted data as a scene", async () => {
+  const peer = await joinRoom("shape", NEW_CLIENT);
+  peer.socket.on("scene-request", (requestId, accept) => {
+    accept(true);
+    for (const bad of [null, undefined, 1, true, [], [[]], {}, { a: [1] }]) {
+      peer.socket.emit("scene-response", requestId, bad, "iv");
+      peer.socket.emit("scene-response", requestId, "scene", bad);
+    }
+    // still waited for: what came before didn't count as an answer
+    peer.socket.emit(
+      "scene-response",
+      requestId,
+      new Uint8Array([1, 2]),
+      new Uint8Array([3]),
+    );
+  });
+  const newcomer = await joinRoom("shape", NEW_CLIENT);
+  while (!newcomer.events("client-broadcast").length) {
+    await flush(newcomer.socket);
+  }
+  await flush(peer.socket);
+  await flush(newcomer.socket);
+
+  assert.deepEqual(
+    newcomer
+      .events("client-broadcast")
+      .map(([, data, iv]) => [
+        [...new Uint8Array(data)],
+        [...new Uint8Array(iv)],
+      ]),
+    [[[1, 2], [3]]],
+  );
+  [peer, newcomer].forEach(({ socket }) => socket.close());
+});
+
 test("tells everyone if nobody answers scene requests (older clients)", async () => {
   const a = await joinRoom("old");
   const b = await joinRoom("old");
