@@ -6,7 +6,13 @@ import {
   reconcileElements,
 } from "@excalidraw/excalidraw";
 import { ErrorDialog } from "@excalidraw/excalidraw/components/ErrorDialog";
-import { APP_NAME, cloneJSON, EVENT, toBrandedType } from "@excalidraw/common";
+import {
+  APP_NAME,
+  arrayToMap,
+  cloneJSON,
+  EVENT,
+  toBrandedType,
+} from "@excalidraw/common";
 import {
   IDLE_THRESHOLD,
   ACTIVE_THRESHOLD,
@@ -20,7 +26,7 @@ import {
 } from "@excalidraw/common";
 import { decryptData } from "@excalidraw/excalidraw/data/encryption";
 import { getVisibleSceneBounds } from "@excalidraw/element";
-import { newElementWith } from "@excalidraw/element";
+import { bumpVersion, newElementWith } from "@excalidraw/element";
 import { isImageElement, isInitializedImageElement } from "@excalidraw/element";
 import { AbortError } from "@excalidraw/excalidraw/errors";
 import { t } from "@excalidraw/excalidraw/i18n";
@@ -61,6 +67,9 @@ import {
   LOAD_IMAGES_TIMEOUT,
   WS_SUBTYPES,
   SYNC_FULL_SCENE_INTERVAL_MS,
+  SCENE_CATCH_UP_TIMEOUT,
+  SCENE_CHECK_DELAY,
+  MAX_SCENE_CHECKS,
   WS_EVENTS,
 } from "../app_constants";
 import {
@@ -91,6 +100,12 @@ import { receivePresentationMessage } from "../presentation/presentationSync";
 
 import { collabErrorIndicatorAtom } from "./CollabError";
 import Portal from "./Portal";
+import {
+  filterByGroups,
+  getDifferingGroups,
+  getNewerElements,
+  getSceneDigest,
+} from "./sceneSync";
 
 import type {
   SocketUpdateDataSource,
@@ -141,6 +156,18 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   idleTimeoutId: number | null;
 
   private socketInitializationTimer?: number;
+  /** joined (again), and nobody sent us the scene yet */
+  private awaitingScene = false;
+  /** ...and we still expect it */
+  private catchingUp = false;
+  private sceneCheckTimer?: number;
+  private remainingSceneChecks = 0;
+  /** ids of elements that peers turned out to lack */
+  private missingElsewhere = new Set<ExcalidrawElement["id"]>();
+  /** we compare our scene with the others', and settle what differs */
+  private isSettling = false;
+  /** messages being decrypted */
+  private receivedMessages = new Set<Promise<unknown>>();
   private lastBroadcastedOrReceivedSceneVersion: number = -1;
   private collaborators = new Map<SocketId, Collaborator>();
   /** the socket ids of the users following the current user */
@@ -413,6 +440,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
 
   private destroySocketClient = (opts?: { isUnload: boolean }) => {
     this.lastBroadcastedOrReceivedSceneVersion = -1;
+    this.onCaughtUp();
     this.portal.close();
     this.fileManager.reset();
     this.followedBy = new Set();
@@ -583,32 +611,60 @@ class Collab extends PureComponent<CollabProps, CollabState> {
           return;
         }
 
-        const decryptedData = await this.decryptPayload(
+        const decryption = this.decryptPayload(
           iv,
           encryptedData,
           this.portal.roomKey,
         );
+        this.receivedMessages.add(decryption);
+        const decryptedData = await decryption;
+        this.receivedMessages.delete(decryption);
 
         switch (decryptedData.type) {
           case WS_SUBTYPES.INVALID_RESPONSE:
             return;
           case WS_SUBTYPES.INIT: {
-            if (!this.portal.socketInitialized) {
-              this.initializeRoom({ fetchScene: false });
+            // also when we come back after losing the connection, with the
+            // scene as it was then
+            if (!this.portal.socketInitialized || this.awaitingScene) {
+              this.awaitingScene = false;
+              this.catchingUp = false;
+              if (!this.portal.socketInitialized) {
+                this.initializeRoom({ fetchScene: false });
+              }
               const remoteElements = toBrandedType<
                 readonly RemoteExcalidrawElement[]
               >(decryptedData.payload.elements);
               const reconciledElements =
-                this._reconcileElements(remoteElements);
+                this.reconcileAndSettleConflicts(remoteElements);
               this.handleRemoteSceneUpdate(reconciledElements);
               // noop if already resolved via init from firebase
               scenePromise.resolve({
                 elements: reconciledElements,
                 scrollToContent: true,
               });
+              this.portal.markAsBroadcasted(remoteElements);
+              const newerElements = getNewerElements(
+                this.getSyncableSceneElements(),
+                remoteElements,
+              );
+              if (newerElements.length) {
+                await this.portal.broadcastScene(
+                  WS_SUBTYPES.UPDATE,
+                  newerElements,
+                  true,
+                );
+              }
+              this.queueSceneCheck();
             }
             break;
           }
+          case WS_SUBTYPES.CHECK:
+            await this.answerSceneCheck(decryptedData.payload);
+            break;
+          case WS_SUBTYPES.DIFF:
+            this.applySceneDiff(decryptedData.payload);
+            break;
           case WS_SUBTYPES.UPDATE:
             this.handleRemoteSceneUpdate(
               this._reconcileElements(
@@ -692,8 +748,10 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     );
 
     this.portal.socket.on("first-in-room", async () => {
-      if (this.portal.socket) {
-        this.portal.socket.off("first-in-room");
+      this.onCaughtUp();
+      if (this.portal.socketInitialized) {
+        // came back before the others: what we have may not be saved yet
+        return;
       }
       const sceneData = await this.initializeRoom({
         fetchScene: true,
@@ -797,6 +855,163 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     );
 
     return reconciledElements;
+  };
+
+  // ---------------------------------------------------------------------------
+  // catching up after joining: a peer sends us its scene, and we send the room
+  // what that scene lacked. Then we send a digest of the result: peers that
+  // have something else answer with their version of it, we send the merged
+  // elements, and check again until everyone has the same. If several people
+  // came back, one of them does it: otherwise each could keep making versions
+  // that the others don't have.
+  // ---------------------------------------------------------------------------
+
+  /** also called when the connection is back after losing it */
+  onJoiningRoom = () => {
+    this.awaitingScene = true;
+    this.catchingUp = true;
+    this.remainingSceneChecks = MAX_SCENE_CHECKS;
+    window.clearTimeout(this.sceneCheckTimer);
+    this.sceneCheckTimer = window.setTimeout(
+      this.sendSceneCheck,
+      SCENE_CATCH_UP_TIMEOUT,
+    );
+  };
+
+  private onCaughtUp = () => {
+    this.awaitingScene = false;
+    this.catchingUp = false;
+    this.isSettling = false;
+    this.missingElsewhere.clear();
+    window.clearTimeout(this.sceneCheckTimer);
+    this.sceneCheckTimer = undefined;
+  };
+
+  receivedMessagesApplied = async () => {
+    await Promise.all(this.receivedMessages);
+  };
+
+  private getSyncableSceneElements = () =>
+    getSyncableElements(this.getSceneElementsIncludingDeleted());
+
+  /**
+   * If both sides changed an element, the outcome gets a version of its own:
+   * whoever has either of the two should accept it.
+   */
+  private reconcileAndSettleConflicts = (
+    remoteElements: readonly RemoteExcalidrawElement[],
+  ) => {
+    const remoteElementsMap = arrayToMap(remoteElements);
+    const elements = this._reconcileElements(remoteElements).map((element) => {
+      const remote = remoteElementsMap.get(element.id);
+      return remote?.version === element.version &&
+        remote.versionNonce !== element.versionNonce
+        ? bumpVersion({ ...element })
+        : element;
+    });
+    this.setLastBroadcastedOrReceivedSceneVersion(getSceneVersion(elements));
+    return elements;
+  };
+
+  private queueSceneCheck = () => {
+    this.isSettling = true;
+    window.clearTimeout(this.sceneCheckTimer);
+    this.sceneCheckTimer = window.setTimeout(
+      this.sendSceneCheck,
+      // - not at the same time as others that joined when we did
+      // - longer each time: answers may take longer than we waited
+      SCENE_CHECK_DELAY *
+        (1 + 2 * Math.random()) *
+        2 ** (MAX_SCENE_CHECKS - this.remainingSceneChecks),
+    );
+  };
+
+  private sendSceneCheck = async () => {
+    this.catchingUp = false;
+    this.isSettling = true;
+    window.clearTimeout(this.sceneCheckTimer);
+    // if nobody has anything to add
+    this.sceneCheckTimer = window.setTimeout(
+      this.onCaughtUp,
+      SCENE_CATCH_UP_TIMEOUT,
+    );
+    const elements = this.getSyncableSceneElements();
+    const missingElements = elements.filter((element) =>
+      this.missingElsewhere.has(element.id),
+    );
+    this.missingElsewhere.clear();
+    if (missingElements.length) {
+      await this.portal.broadcastScene(
+        WS_SUBTYPES.UPDATE,
+        missingElements,
+        true,
+      );
+    }
+    if (this.remainingSceneChecks > 0) {
+      this.remainingSceneChecks--;
+      await this.portal.broadcastSceneCheck(getSceneDigest(elements));
+    }
+  };
+
+  private answerSceneCheck = async ({
+    socketId,
+    digest,
+  }: SocketUpdateDataSource["SCENE_CHECK"]["payload"]) => {
+    await this.receivedMessagesApplied();
+    if (
+      !this.portal.isOpen() ||
+      // we may lack a lot, and will send a check ourselves
+      this.catchingUp ||
+      !this.collaborators.has(socketId)
+    ) {
+      return;
+    }
+    const elements = this.getSyncableSceneElements();
+    const groups = getDifferingGroups(getSceneDigest(elements), digest);
+    if (this.sceneCheckTimer && socketId < this.portal.socket!.id!) {
+      // that peer settles it, for us too
+      this.onCaughtUp();
+      if (groups.size) {
+        // unless it leaves before it's done
+        this.sceneCheckTimer = window.setTimeout(
+          this.sendSceneCheck,
+          SCENE_CATCH_UP_TIMEOUT * (1 + Math.random()),
+        );
+      }
+    }
+    if (groups.size) {
+      await this.portal.sendSceneDiff(socketId, {
+        groups: Array.from(groups),
+        elements: filterByGroups(elements, groups),
+      });
+    }
+  };
+
+  private applySceneDiff = (
+    diff: SocketUpdateDataSource["SCENE_DIFF"]["payload"],
+  ) => {
+    if (!this.isSettling) {
+      return;
+    }
+    const previousElements = this.getSyncableSceneElements();
+    this.handleRemoteSceneUpdate(
+      this.reconcileAndSettleConflicts(
+        toBrandedType<readonly RemoteExcalidrawElement[]>(diff.elements),
+      ),
+    );
+    const elements = this.getSyncableSceneElements();
+    const news = [
+      ...getNewerElements(
+        filterByGroups(elements, new Set(diff.groups)),
+        diff.elements,
+      ),
+      // what we lacked: others may, too
+      ...getNewerElements(elements, previousElements),
+    ];
+    if (news.length) {
+      news.forEach((element) => this.missingElsewhere.add(element.id));
+      this.queueSceneCheck();
+    }
   };
 
   private loadImageFiles = throttle(async () => {
