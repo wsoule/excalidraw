@@ -919,9 +919,7 @@ describe("inkStream", () => {
       for (const message of messages) {
         if (!isValid(message)) {
           forge(viewer, message);
-          expect(viewer.state, JSON.stringify(message).slice(0, 300)).toBe(
-            shown.state,
-          );
+          expect(viewer.state).toBe(shown.state);
           expect(viewer.draft).toBe(shown.draft);
         }
       }
