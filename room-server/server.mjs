@@ -19,6 +19,8 @@ import path from "node:path";
 
 import { Server as SocketIO } from "socket.io";
 
+import { createSceneRequests } from "./sceneRequests.mjs";
+
 const PORT = Number(process.env.PORT) || 3002;
 const CORS_ORIGIN = process.env.CORS_ORIGIN || "*";
 const DATA_DIR = process.env.DATA_DIR || "./data";
@@ -28,6 +30,8 @@ const MAX_SCENE_BYTES =
 
 const SCENES_DIR = path.join(DATA_DIR, "scenes");
 const ROOM_ID = /^[a-zA-Z0-9_-]{1,64}$/;
+/** what a share link can hold (RE_COLLAB_LINK in the app): any length */
+const JOINABLE_ROOM_ID = /^[a-zA-Z0-9_-]+$/;
 
 const log = (...args) => console.log(new Date().toISOString(), ...args);
 
@@ -188,7 +192,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 // -----------------------------------------------------------------------------
-// socket.io (same protocol as excalidraw-room)
+// socket.io (same protocol as excalidraw-room, plus sceneRequests.mjs)
 // -----------------------------------------------------------------------------
 
 // Clients can send anything, and an error in a handler stops the process, for
@@ -215,19 +219,30 @@ const io = new SocketIO(server, {
   maxHttpBufferSize: MAX_SCENE_BYTES,
 });
 
+const sceneRequests = createSceneRequests(io);
+
 io.on("connection", (socket) => {
   io.to(`${socket.id}`).emit("init-room");
 
-  socket.on("join-room", async (roomID) => {
-    if (!isRoomID(roomID)) {
+  socket.on("join-room", async (roomID, options) => {
+    if (
+      // (`socket.join` would take an array of rooms, too)
+      typeof roomID !== "string" ||
+      !JOINABLE_ROOM_ID.test(roomID) ||
+      // every socket is in a room named after its id, to send to it directly:
+      // not for others to listen in on
+      io.sockets.sockets.has(roomID)
+    ) {
       return;
     }
+    const isNewcomer = !socket.rooms.has(roomID);
+    socket.data.answersSceneRequests = options?.sceneRequests === true;
     await socket.join(roomID);
     const sockets = await io.in(roomID).fetchSockets();
     if (sockets.length <= 1) {
       io.to(`${socket.id}`).emit("first-in-room");
-    } else {
-      socket.broadcast.to(roomID).emit("new-user", socket.id);
+    } else if (isNewcomer) {
+      sceneRequests.request(socket, roomID);
     }
     io.in(roomID).emit(
       "room-user-change",
@@ -240,6 +255,10 @@ io.on("connection", (socket) => {
       return;
     }
     socket.broadcast.to(roomID).emit("client-broadcast", encryptedData, iv);
+  });
+
+  socket.on("scene-response", (requestId, encryptedData, iv) => {
+    sceneRequests.respond(socket, requestId, encryptedData, iv);
   });
 
   socket.on("server-volatile-broadcast", (roomID, encryptedData, iv) => {
@@ -273,6 +292,7 @@ io.on("connection", (socket) => {
 
   socket.on("disconnecting", async () => {
     for (const roomID of Array.from(socket.rooms)) {
+      sceneRequests.leave(socket, roomID);
       const otherClients = (await io.in(roomID).fetchSockets()).filter(
         (roomSocket) => roomSocket.id !== socket.id,
       );
