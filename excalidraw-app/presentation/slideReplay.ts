@@ -1,5 +1,4 @@
 import { arrayToMap } from "@excalidraw/common";
-import { exportToSvg } from "@excalidraw/excalidraw";
 import {
   getElementsOverlappingFrame,
   getFreeDrawSvgPath,
@@ -13,7 +12,7 @@ import {
   getStrokePosition,
   getTimelineDuration,
 } from "./drawingTiming";
-import { getExportAppState } from "./slides";
+import { renderSlideToSvg } from "./slides";
 
 import type { TimelineEntry } from "./drawingTiming";
 import type { Slide, SlideRenderInput } from "./slides";
@@ -22,22 +21,11 @@ import type { Slide, SlideRenderInput } from "./slides";
  * Renders a slide as an inline SVG whose element nodes are tagged with their
  * ids, so they can be animated individually.
  */
-export const renderSlideForReplay = async (
+export const renderSlideForReplay = (
   slide: Slide,
   input: SlideRenderInput,
-): Promise<SVGSVGElement> => {
-  const svg = await exportToSvg({
-    elements: input.elements,
-    appState: getExportAppState(input),
-    files: input.files,
-    exportingFrame: slide,
-    exportPadding: 0,
-    markElementIds: true,
-  });
-  svg.removeAttribute("width");
-  svg.removeAttribute("height");
-  return svg;
-};
+): Promise<SVGSVGElement> =>
+  renderSlideToSvg(slide, input, { markElementIds: true });
 
 export const getSlideReplayTimeline = (slide: Slide, input: SlideRenderInput) =>
   buildReplayTimeline(

@@ -7,6 +7,7 @@ import { atom, useAtom, useSetAtom } from "../app-jotai";
 
 import { renderSlideForReplay } from "./slideReplay";
 import {
+  getNextSlideToRender,
   getSlideRenderInput,
   getSlides,
   isSlideLive,
@@ -80,6 +81,8 @@ const PENCIL_DOUBLE_TAP_DISTANCE = 15;
 
 const LASER_BROADCAST_INTERVAL = 25;
 const FULLSCREEN_HINT_DURATION = 4000;
+/** head start for showing a slide over making pictures of the others */
+const SHOW_PICTURE_TIME = 100;
 
 /** replaying how slides were drawn is opt-in (✎ / A) */
 const loadAnimatePreference = () => {
@@ -474,19 +477,24 @@ const Presenter = ({
     }
   }, [animate, index, slides, getReplaySvg]);
 
-  // render slides: the starting one first, then the rest in the background
+  // render slides: always the one that's needed first, wherever the presenter
+  // has gone in the meantime, then the rest in the background
+  const indexRef = useRef(index);
+  indexRef.current = index;
   useEffect(() => {
     let cancelled = false;
     const created: string[] = [];
     // (a repeated slide is rendered once)
-    const order = new Map(
-      [...slides.slice(startIndex), ...slides.slice(0, startIndex)].map(
-        (slide) => [slide.id, slide],
-      ),
-    );
+    const pending = new Set(slides.map((slide) => slide.id));
 
     (async () => {
-      for (const slide of order.values()) {
+      let slide: Slide | undefined;
+      while (
+        !cancelled &&
+        (slide = getNextSlideToRender(slides, pending, indexRef.current))
+      ) {
+        const { id } = slide;
+        pending.delete(id);
         try {
           const url = await renderSlideToSvgUrl(slide, input);
           if (cancelled) {
@@ -495,13 +503,17 @@ const Presenter = ({
           }
           created.push(url);
           setUrls((prevUrls) =>
-            prevUrls.map((prevUrl, i) =>
-              slides[i].id === slide.id ? url : prevUrl,
-            ),
+            prevUrls.map((prevUrl, i) => (slides[i].id === id ? url : prevUrl)),
           );
         } catch (error) {
           console.error(error);
         }
+        // let the page handle input and paint in between, and get the slide
+        // that's waited for on screen before going on
+        const isWaitedFor = slides[indexRef.current].id === id;
+        await new Promise((resolve) =>
+          setTimeout(resolve, isWaitedFor ? SHOW_PICTURE_TIME : 0),
+        );
       }
     })();
 
@@ -509,7 +521,7 @@ const Presenter = ({
       cancelled = true;
       created.forEach((url) => URL.revokeObjectURL(url));
     };
-  }, [slides, input, startIndex]);
+  }, [slides, input]);
 
   // things moved on a live slide: update its picture (overview, or when it's
   // no longer live)

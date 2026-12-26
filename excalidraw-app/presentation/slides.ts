@@ -1,14 +1,24 @@
+import { arrayToMap } from "@excalidraw/common";
 import {
   CaptureUpdateAction,
+  Fonts,
   exportToCanvas,
   exportToSvg,
   newElementWith,
 } from "@excalidraw/excalidraw";
-import { isFrameLikeElement } from "@excalidraw/element";
+import {
+  containsCJK,
+  getBoundTextElement,
+  getContainerElement,
+  getElementsOverlappingFrame,
+  isFrameLikeElement,
+  isTextElement,
+} from "@excalidraw/element";
 
 import type {
   ExcalidrawElement,
   ExcalidrawFrameLikeElement,
+  ExcalidrawTextElement,
   NonDeleted,
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
@@ -293,27 +303,160 @@ export const getExportAppState = (input: SlideRenderInput) => ({
   exportWithDarkMode: input.appState.theme === "dark",
 });
 
-/** Renders a slide as SVG (vector, crisp at any screen size). */
+/**
+ * What exporting the slide needs, instead of the whole deck: what's on it, and
+ * labels and their containers even if just one of the two is on it (they're
+ * positioned by each other; the export leaves out what's not on the slide).
+ */
+export const getSlideElements = (
+  slide: Slide,
+  { elements }: Pick<SlideRenderInput, "elements">,
+): NonDeletedExcalidrawElement[] => {
+  const elementsMap = arrayToMap(elements);
+  const needed = new Set<string>();
+  for (const element of getElementsOverlappingFrame(
+    elements,
+    slide,
+    elementsMap,
+  )) {
+    needed.add(element.id);
+    const other = isTextElement(element)
+      ? getContainerElement(element, elementsMap)
+      : getBoundTextElement(element, elementsMap);
+    if (other) {
+      needed.add(other.id);
+    }
+  }
+  return elements.filter((element) => needed.has(element.id));
+};
+
+type FontText = Pick<
+  ExcalidrawTextElement,
+  "type" | "fontFamily" | "originalText"
+>;
+
+const makeFontFaces = (texts: readonly FontText[]) =>
+  Fonts.generateFontFaceDeclarations(texts as ExcalidrawTextElement[]);
+
+/**
+ * Fonts by family, as embedded in the slides of a deck. Usually `@font-face`
+ * rules with all glyphs the deck uses: making them is slow, and most slides
+ * use the same families.
+ *
+ * With CJK text in the deck that can be 200+ font files, so each slide gets
+ * just its own glyphs. The CJK font is there for all of them though (other
+ * characters can come from it too), hence `cjk`: a character that adds it.
+ */
+type DeckFont = { rules: Promise<string[]> } | { cjk: FontText };
+
+const deckFonts = new WeakMap<SlideRenderInput, Map<number, DeckFont>>();
+
+const getDeckFonts = (input: SlideRenderInput) => {
+  const fonts = deckFonts.get(input) ?? new Map<number, DeckFont>();
+  deckFonts.set(input, fonts);
+  return fonts;
+};
+
+const makeDeckFont = (fontFamily: number, input: SlideRenderInput) => {
+  const texts = input.elements
+    .filter(isTextElement)
+    .filter((text) => text.fontFamily === fontFamily);
+
+  for (const text of texts) {
+    const character = Array.from(text.originalText).find(containsCJK);
+    if (character) {
+      return { cjk: { ...text, originalText: character } };
+    }
+  }
+
+  const fonts = getDeckFonts(input);
+  const rules = makeFontFaces(texts).then((fontFaces) => {
+    // a font that couldn't be fetched (offline?): the next slide tries again
+    if (!fontFaces.every((rule) => rule.includes("url(data:"))) {
+      fonts.delete(fontFamily);
+    }
+    return fontFaces;
+  });
+  return { rules };
+};
+
+const getSlideFontFaces = async (
+  slideElements: readonly NonDeletedExcalidrawElement[],
+  input: SlideRenderInput,
+): Promise<string[]> => {
+  const texts = slideElements.filter(isTextElement);
+  const families = new Set(texts.map((text) => text.fontFamily));
+  const fonts = getDeckFonts(input);
+
+  const fontFaces = await Promise.all(
+    Array.from(families, (fontFamily) => {
+      const font = fonts.get(fontFamily) ?? makeDeckFont(fontFamily, input);
+      fonts.set(fontFamily, font);
+      return "rules" in font
+        ? font.rules
+        : makeFontFaces([
+            ...texts.filter((text) => text.fontFamily === fontFamily),
+            font.cjk,
+          ]);
+    }),
+  );
+  return fontFaces.flat();
+};
+
+/** Renders a slide as SVG, sized by whatever it's put in. */
+export const renderSlideToSvg = async (
+  slide: Slide,
+  input: SlideRenderInput,
+  opts?: { markElementIds?: boolean },
+): Promise<SVGSVGElement> => {
+  const elements = getSlideElements(slide, input);
+  const [svg, fontFaces] = await Promise.all([
+    exportToSvg({
+      elements,
+      appState: getExportAppState(input),
+      files: input.files,
+      exportingFrame: slide,
+      exportPadding: 0,
+      skipInliningFonts: true,
+      ...opts,
+    }),
+    getSlideFontFaces(elements, input),
+  ]);
+  svg.querySelector("style.style-fonts")!.textContent = fontFaces.join("\n");
+  svg.removeAttribute("width");
+  svg.removeAttribute("height");
+  return svg;
+};
+
+/** Renders a slide as a picture (vector, crisp at any screen size). */
 export const renderSlideToSvgUrl = async (
   slide: Slide,
   input: SlideRenderInput,
 ): Promise<string> => {
-  const svg = await exportToSvg({
-    elements: input.elements,
-    appState: getExportAppState(input),
-    files: input.files,
-    exportingFrame: slide,
-    exportPadding: 0,
-  });
-  // let the <img> scale the slide to fit the screen
-  svg.removeAttribute("width");
-  svg.removeAttribute("height");
-
+  const svg = await renderSlideToSvg(slide, input);
   const blob = new Blob([new XMLSerializer().serializeToString(svg)], {
     type: "image/svg+xml",
   });
   return URL.createObjectURL(blob);
 };
+
+/**
+ * The slide to make a picture of next: the one that's shown, then the ones
+ * you can go to from there, then the rest onwards from it.
+ */
+export const getNextSlideToRender = (
+  slides: readonly Slide[],
+  /** ids of slides without a picture */
+  pending: ReadonlySet<string>,
+  index: number,
+): Slide | undefined =>
+  [
+    slides[index],
+    slides[index + 1],
+    slides[index - 1],
+    ...slides.slice(index),
+    ...slides.slice(0, index),
+  ].find((slide) => slide && pending.has(slide.id));
 
 /** Longest PDF page side in points (13.33in, the size of a 16:9 slide deck) */
 const PDF_PAGE_MAX_SIDE = 960;
@@ -352,7 +495,7 @@ export const exportSlidesToPdf = async (
     opts.onProgress?.(pages.length, slides.length);
 
     const canvas = await exportToCanvas({
-      elements: input.elements,
+      elements: getSlideElements(slide, input),
       appState: getExportAppState(input),
       files: input.files,
       exportingFrame: slide,
