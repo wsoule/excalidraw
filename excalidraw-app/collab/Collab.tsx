@@ -60,6 +60,9 @@ import type { Mutable, ValueOf } from "@excalidraw/common/utility-types";
 
 import { appJotaiStore, atom } from "../app-jotai";
 import {
+  BACKUP_SAVE_DELAY_AFTER_LEAVE_MS,
+  BACKUP_SAVE_DELAY_MS,
+  BACKUP_SAVE_STEP_MS,
   CURSOR_SYNC_TIMEOUT,
   FILE_UPLOAD_MAX_BYTES,
   FIREBASE_STORAGE_PREFIXES,
@@ -95,6 +98,7 @@ import {
   importUsernameFromLocalStorage,
   saveUsernameToLocalStorage,
 } from "../data/localStorage";
+import { confirmRoomSceneSaved, isBehindRoomScene } from "../data/roomStorage";
 import { resetBrowserStateVersions } from "../data/tabSync";
 import { receivePresentationMessage } from "../presentation/presentationSync";
 
@@ -172,6 +176,13 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   private collaborators = new Map<SocketId, Collaborator>();
   /** the socket ids of the users following the current user */
   private followedBy = new Set<SocketId>();
+  /** changes made here (not received from others) since the last save */
+  private hasOwnUnsavedChanges = false;
+  private backupSave: {
+    timer: number;
+    due: number;
+    elements: readonly SyncableExcalidrawElement[];
+  } | null = null;
 
   constructor(props: CollabProps) {
     super(props);
@@ -311,6 +322,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       window.clearTimeout(this.idleTimeoutId);
       this.idleTimeoutId = null;
     }
+    this.cancelBackupSave();
     this.onUmmount?.();
   }
 
@@ -350,13 +362,17 @@ class Collab extends PureComponent<CollabProps, CollabState> {
 
   saveCollabRoomToFirebase = async (
     syncableElements: readonly SyncableExcalidrawElement[],
+    opts?: { refetch: boolean },
   ) => {
     syncableElements = cloneJSON(syncableElements);
+    const { hasOwnUnsavedChanges } = this;
+    this.hasOwnUnsavedChanges = false;
     try {
       const storedElements = await saveToFirebase(
         this.portal,
         syncableElements,
         this.excalidrawAPI.getAppState(),
+        opts,
       );
 
       this.resetErrorIndicator();
@@ -384,6 +400,14 @@ class Collab extends PureComponent<CollabProps, CollabState> {
 
       if (this.isCollaborating()) {
         this.setErrorIndicator(errorMessage);
+
+        // try again
+        if (hasOwnUnsavedChanges) {
+          this.hasOwnUnsavedChanges = true;
+          this.queueSaveToFirebase();
+        } else {
+          this.queueBackupSave();
+        }
       }
 
       console.error(error);
@@ -444,6 +468,8 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     this.portal.close();
     this.fileManager.reset();
     this.followedBy = new Set();
+    this.hasOwnUnsavedChanges = false;
+    this.cancelBackupSave();
     if (!opts?.isUnload) {
       this.setIsCollaborating(false);
       this.setActiveRoomLink(null);
@@ -673,6 +699,13 @@ class Collab extends PureComponent<CollabProps, CollabState> {
                 ),
               ),
             );
+            break;
+          case WS_SUBTYPES.SAVED:
+            if (this.portal.roomId) {
+              confirmRoomSceneSaved(this.portal.roomId, decryptedData.payload);
+              // (it may include changes that never reached us)
+              this.queueBackupSave();
+            }
             break;
           case WS_SUBTYPES.MOUSE_LOCATION: {
             const { pointer, button, username, selectedElementIds } =
@@ -1110,8 +1143,16 @@ class Collab extends PureComponent<CollabProps, CollabState> {
         ),
       );
     }
+    const hasSomeoneLeft = [...this.collaborators.keys()].some(
+      (socketId) => !collaborators.has(socketId),
+    );
     this.collaborators = collaborators;
     this.excalidrawAPI.updateScene({ collaborators });
+
+    if (hasSomeoneLeft) {
+      // maybe before they could save their changes
+      this.queueBackupSave(BACKUP_SAVE_DELAY_AFTER_LEAVE_MS);
+    }
 
     // unfollow if the followed user left the room
     const userToFollow = appJotaiStore.get(userToFollowAtom);
@@ -1187,12 +1228,20 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       this.portal.broadcastScene(WS_SUBTYPES.UPDATE, elements, false);
       this.lastBroadcastedOrReceivedSceneVersion = getSceneVersion(elements);
       this.queueBroadcastAllElements();
+      return true;
     }
+    return false;
   };
 
   syncElements = (elements: readonly OrderedExcalidrawElement[]) => {
-    this.broadcastElements(elements);
-    this.queueSaveToFirebase();
+    if (this.broadcastElements(elements)) {
+      this.hasOwnUnsavedChanges = true;
+    }
+    if (this.hasOwnUnsavedChanges) {
+      this.queueSaveToFirebase();
+    } else {
+      this.queueBackupSave();
+    }
   };
 
   queueBroadcastAllElements = throttle(() => {
@@ -1222,6 +1271,66 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     SYNC_FULL_SCENE_INTERVAL_MS,
     { leading: false },
   );
+
+  private cancelBackupSave = () => {
+    if (this.backupSave) {
+      window.clearTimeout(this.backupSave.timer);
+      this.backupSave = null;
+    }
+  };
+
+  /**
+   * Whoever makes a change saves it. In case they can't (they crashed, went
+   * offline...), everyone else checks later that what they have now was saved,
+   * and saves it if not. People take turns, so that only the first has to.
+   */
+  private queueBackupSave = (delay = BACKUP_SAVE_DELAY_MS) => {
+    const turn = [...this.collaborators.keys()]
+      .sort()
+      .indexOf(this.portal.socket?.id as SocketId);
+    const wait = delay + Math.min(Math.max(turn, 0), 10) * BACKUP_SAVE_STEP_MS;
+    const due = Date.now() + wait;
+    if (this.backupSave && this.backupSave.due <= due) {
+      return;
+    }
+    this.cancelBackupSave();
+    this.backupSave = {
+      due,
+      timer: window.setTimeout(this.runBackupSave, wait),
+      // (elements get mutated)
+      elements: this.getSyncableScene().map((element) => ({ ...element })),
+    };
+  };
+
+  private runBackupSave = () => {
+    const elements = this.backupSave?.elements;
+    this.backupSave = null;
+    const { roomId } = this.portal;
+    if (!elements || !roomId || !this.isCollaborating()) {
+      return;
+    }
+    if (!this.portal.socketInitialized) {
+      this.queueBackupSave();
+      return;
+    }
+    const currentElements = this.getSyncableScene();
+    if (
+      !isSavedToFirebase(this.portal, elements) ||
+      isBehindRoomScene(roomId, currentElements)
+    ) {
+      this.saveCollabRoomToFirebase(currentElements, { refetch: true });
+      return;
+    }
+    // (in case we failed to save it before someone else did)
+    this.resetErrorIndicator();
+    // newer changes: give whoever made them time to save them
+    if (!isSavedToFirebase(this.portal, currentElements)) {
+      this.queueBackupSave();
+    }
+  };
+
+  private getSyncableScene = () =>
+    getSyncableElements(this.getSceneElementsIncludingDeleted());
 
   setUserToFollow = (userToFollow: UserToFollow | null) => {
     const prev = appJotaiStore.get(userToFollowAtom) ?? null;
