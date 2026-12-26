@@ -19,6 +19,8 @@ import path from "node:path";
 
 import { Server as SocketIO } from "socket.io";
 
+import { createSceneRequests } from "./sceneRequests.mjs";
+
 const PORT = Number(process.env.PORT) || 3002;
 const CORS_ORIGIN = process.env.CORS_ORIGIN || "*";
 const DATA_DIR = process.env.DATA_DIR || "./data";
@@ -188,7 +190,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 // -----------------------------------------------------------------------------
-// socket.io (same protocol as excalidraw-room)
+// socket.io (same protocol as excalidraw-room, plus sceneRequests.mjs)
 // -----------------------------------------------------------------------------
 
 const io = new SocketIO(server, {
@@ -203,16 +205,25 @@ const io = new SocketIO(server, {
   maxHttpBufferSize: MAX_SCENE_BYTES,
 });
 
+const sceneRequests = createSceneRequests(io);
+
 io.on("connection", (socket) => {
   io.to(`${socket.id}`).emit("init-room");
 
-  socket.on("join-room", async (roomID) => {
+  socket.on("join-room", async (roomID, options) => {
+    // every socket is in a room named after its id, to send to it directly:
+    // not for others to listen in on
+    if (io.sockets.sockets.has(roomID)) {
+      return;
+    }
+    const isNewcomer = !socket.rooms.has(roomID);
+    socket.data.answersSceneRequests = options?.sceneRequests === true;
     await socket.join(roomID);
     const sockets = await io.in(roomID).fetchSockets();
     if (sockets.length <= 1) {
       io.to(`${socket.id}`).emit("first-in-room");
-    } else {
-      socket.broadcast.to(roomID).emit("new-user", socket.id);
+    } else if (isNewcomer) {
+      sceneRequests.request(socket, roomID);
     }
     io.in(roomID).emit(
       "room-user-change",
@@ -222,6 +233,10 @@ io.on("connection", (socket) => {
 
   socket.on("server-broadcast", (roomID, encryptedData, iv) => {
     socket.broadcast.to(roomID).emit("client-broadcast", encryptedData, iv);
+  });
+
+  socket.on("scene-response", (requestId, encryptedData, iv) => {
+    sceneRequests.respond(socket, requestId, encryptedData, iv);
   });
 
   socket.on("server-volatile-broadcast", (roomID, encryptedData, iv) => {
@@ -248,6 +263,7 @@ io.on("connection", (socket) => {
 
   socket.on("disconnecting", async () => {
     for (const roomID of Array.from(socket.rooms)) {
+      sceneRequests.leave(socket, roomID);
       const otherClients = (await io.in(roomID).fetchSockets()).filter(
         (roomSocket) => roomSocket.id !== socket.id,
       );

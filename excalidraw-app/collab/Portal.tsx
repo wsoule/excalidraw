@@ -12,7 +12,7 @@ import type {
 } from "@excalidraw/excalidraw/types";
 
 import { WS_EVENTS, FILE_UPLOAD_TIMEOUT, WS_SUBTYPES } from "../app_constants";
-import { isSyncableElement } from "../data";
+import { getSyncableElements, isSyncableElement } from "../data";
 import { setPresentationSender } from "../presentation/presentationSync";
 
 import type {
@@ -22,6 +22,7 @@ import type {
 } from "../data";
 import type { PresentationMessage } from "../presentation/presentationSync";
 import type { TCollabClass } from "./Collab";
+import type { SceneDigest } from "./sceneSync";
 import type { Socket } from "socket.io-client";
 
 class Portal {
@@ -44,16 +45,42 @@ class Portal {
     // Initialize socket listeners
     this.socket.on("init-room", () => {
       if (this.socket) {
-        this.socket.emit("join-room", this.roomId);
+        this.collab.onJoiningRoom();
+        this.socket.emit("join-room", this.roomId, { sceneRequests: true });
         trackEvent("share", "room joined");
       }
     });
-    this.socket.on("new-user", async (_socketId: string) => {
-      this.broadcastScene(
-        WS_SUBTYPES.INIT,
-        this.collab.getSceneElementsIncludingDeleted(),
-        /* syncAll */ true,
-      );
+    // the server picked us to send the scene to somebody who joined
+    this.socket.on(
+      WS_EVENTS.SCENE_REQUEST,
+      async (requestId: string, accept: (accepted: boolean) => void) => {
+        const socketId = this.socket?.id;
+        accept(this.isOpen());
+        if (this.isOpen()) {
+          const data = await this.getInitialSceneData();
+          // the request is void once we reconnected
+          await this._encryptSocketData(data, (encryptedBuffer, iv) => {
+            if (this.socket?.id === socketId) {
+              this.socket?.emit(
+                WS_EVENTS.SCENE_RESPONSE,
+                requestId,
+                encryptedBuffer,
+                iv,
+              );
+            }
+          });
+        }
+      },
+    );
+    // servers that don't pick somebody tell everyone
+    this.socket.on("new-user", async (socketId: string) => {
+      if (this.isOpen()) {
+        await this._broadcastSocketData(
+          await this.getInitialSceneData(),
+          false,
+          socketId,
+        );
+      }
     });
     this.socket.on("room-user-change", (clients: SocketId[]) => {
       this.collab.setCollaborators(clients);
@@ -92,18 +119,47 @@ class Portal {
     volatile: boolean = false,
     roomId?: string,
   ) {
-    if (this.isOpen()) {
-      const json = JSON.stringify(data);
-      const encoded = new TextEncoder().encode(json);
-      const { encryptedBuffer, iv } = await encryptData(this.roomKey!, encoded);
-
+    await this._encryptSocketData(data, (encryptedBuffer, iv) => {
       this.socket?.emit(
         volatile ? WS_EVENTS.SERVER_VOLATILE : WS_EVENTS.SERVER,
         roomId ?? this.roomId,
         encryptedBuffer,
         iv,
       );
+    });
+  }
+
+  private async _encryptSocketData(
+    data: SocketUpdateData,
+    send: (encryptedBuffer: ArrayBuffer, iv: Uint8Array) => void,
+  ) {
+    if (this.isOpen()) {
+      const json = JSON.stringify(data);
+      const encoded = new TextEncoder().encode(json);
+      const { encryptedBuffer, iv } = await encryptData(this.roomKey!, encoded);
+      send(encryptedBuffer, iv);
     }
+  }
+
+  /** others have these versions: no need to send them with the next edit */
+  markAsBroadcasted(elements: readonly OrderedExcalidrawElement[]) {
+    for (const element of elements) {
+      this.broadcastedElementVersions.set(element.id, element.version);
+    }
+  }
+
+  private async getInitialSceneData() {
+    // the server may ask right after passing on an update
+    await this.collab.receivedMessagesApplied();
+    const elements = getSyncableElements(
+      this.collab.getSceneElementsIncludingDeleted(),
+    );
+    this.markAsBroadcasted(elements);
+    this.queueFileUpload();
+    return {
+      type: WS_SUBTYPES.INIT,
+      payload: { elements },
+    } as SocketUpdateDataSource["SCENE_INIT"] as SocketUpdateData;
   }
 
   queueFileUpload = throttle(async () => {
@@ -153,6 +209,13 @@ class Portal {
       throw new Error("syncAll must be true when sending SCENE.INIT");
     }
 
+    if (!this.socket?.connected) {
+      // would be sent once we're back, to everyone. We send what the room lacks
+      // then (see `onJoiningRoom`), which is less than all of this.
+      this.queueFileUpload();
+      return;
+    }
+
     // sync out only the elements we think we need to to save bandwidth.
     // periodically we'll resync the whole thing to make sure no one diverges
     // due to a dropped message (server goes down etc).
@@ -175,16 +238,33 @@ class Portal {
       },
     };
 
-    for (const syncableElement of syncableElements) {
-      this.broadcastedElementVersions.set(
-        syncableElement.id,
-        syncableElement.version,
-      );
-    }
+    this.markAsBroadcasted(syncableElements);
 
     this.queueFileUpload();
 
     await this._broadcastSocketData(data as SocketUpdateData);
+  };
+
+  broadcastSceneCheck = (digest: SceneDigest) => {
+    if (this.socket?.id) {
+      const data: SocketUpdateDataSource["SCENE_CHECK"] = {
+        type: WS_SUBTYPES.CHECK,
+        payload: { socketId: this.socket.id as SocketId, digest },
+      };
+      return this._broadcastSocketData(data as SocketUpdateData);
+    }
+  };
+
+  /** answers a peer's scene check (only that peer gets it) */
+  sendSceneDiff = (
+    socketId: SocketId,
+    payload: SocketUpdateDataSource["SCENE_DIFF"]["payload"],
+  ) => {
+    const data: SocketUpdateDataSource["SCENE_DIFF"] = {
+      type: WS_SUBTYPES.DIFF,
+      payload,
+    };
+    return this._broadcastSocketData(data as SocketUpdateData, false, socketId);
   };
 
   broadcastIdleChange = (userState: UserIdleState) => {

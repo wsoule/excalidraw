@@ -39,6 +39,7 @@ import { encodeFilesForUpload } from "./FileManager";
 import { saveFilesToFirebase } from "./firebase";
 
 import type { WS_SUBTYPES } from "../app_constants";
+import type { SceneDigest } from "../collab/sceneSync";
 import type { PresentationMessage } from "../presentation/presentationSync";
 
 export type SyncableExcalidrawElement = OrderedExcalidrawElement &
@@ -90,6 +91,22 @@ export type SocketUpdateDataSource = {
   SCENE_UPDATE: {
     type: WS_SUBTYPES.UPDATE;
     payload: {
+      elements: readonly OrderedExcalidrawElement[];
+    };
+  };
+  /** sent after joining, for peers to compare with their scene */
+  SCENE_CHECK: {
+    type: WS_SUBTYPES.CHECK;
+    payload: {
+      socketId: SocketId;
+      digest: SceneDigest;
+    };
+  };
+  /** the answer if it differs: what the peer has in the groups that do */
+  SCENE_DIFF: {
+    type: WS_SUBTYPES.DIFF;
+    payload: {
+      groups: readonly number[];
       elements: readonly OrderedExcalidrawElement[];
     };
   };
